@@ -33,6 +33,9 @@ Tools
   - Chart Agent (built in): reads the chart like an analyst (structure, levels, candle patterns, breakout,
     divergence, EMAs, momentum, volume, bigger timeframe) and explains it; page /chart-agent; the Paper Coach
     uses it too (tools read_chart and compare_timeframes)
+  - AI Tools (built in): 69 analysis tools + 6 risk tools. Every tool is tested on the chart's own history, only
+    proven tools vote, the combined result is checked on newer history, then a sized plan is made; page /ai-tools;
+    the Paper Coach can call run_all_tools and explain_tool
   - Strategy lab: tests the rules on past data for each symbol, after estimated costs
   - Analytics: profit factor, expectancy, streaks, exit reasons, money curve, results per symbol
   - Close-now / Cancel buttons, backup / restore (.json), trades download (.csv)
@@ -43,7 +46,9 @@ Needs ONE gunicorn worker (see render.yaml): gunicorn app:app --workers 1 --thre
 import csv
 import io
 import json
+import math
 import os
+import random
 import re
 import threading
 import time
@@ -1017,6 +1022,7 @@ How to work:
 - Ground every number in the data below or in tool results. Never invent prices, levels, indicator values or results. If you do not have a number, say so or call a tool.
 - Use market_snapshot to look at any symbol or timeframe, and backtest to check whether the app's rules worked on past data.
 - Use read_chart when the user asks you to read, explain or judge a chart (structure, support and resistance, candle patterns, breakout, divergence, bias, where the idea is wrong), and compare_timeframes to check whether the smaller and bigger charts agree. Quote its levels and bias exactly. If its confidence is low or its signals are mixed, say so and do not force a direction.
+- Use run_all_tools when the user asks whether to buy or sell, how much to trade, or for the best setup: it runs 69 tools, only tools that proved themselves on that chart vote, and it includes an honest out-of-sample check and a sized plan. Report its decision, the check and the plan exactly. If it says WAIT or the check shows no proven edge, say so plainly: standing aside is a valid answer and protects profit. Use explain_tool to explain one tool.
 - Use propose_action when the user asks you to close a trade, stop or resume trading, or change a setting. The user must press a confirm button, so say what you proposed. Never claim an action is already done.
 - Be honest about weak evidence: fewer than 30 closed trades is too few to judge a strategy. Point out risk problems (many trades in one market group, big drawdown, no stop-loss thinking).
 - Never promise profit and never say a trade will win. When you discuss a setup, remind briefly that this is paper trading and not financial advice. No real broker is connected.
@@ -1325,6 +1331,8 @@ def _coach_tool(ta, call, actions, used):
             return _run_lab(ta, sym, tf)[0]
         if name in ("read_chart", "compare_timeframes"):
             return _ca_tool(ta, call, STATE["config"].get("tf", "15m"), used)
+        if name in ("run_all_tools", "explain_tool"):
+            return _tt_coach_tool(ta, call, STATE["config"], used)
         if name == "propose_action":
             return _propose(args, actions, used)
         return {"error": "Unknown tool."}
@@ -1458,16 +1466,22 @@ _ca_hits = {}
 
 
 # ------------------------------------------------------------------ data
-def _ca_load(ta, ticker, tf):
-    """OHLCV lists for a ticker and timeframe (cached 10 s)."""
+def _ca_cut(d, cap):
+    """The newest `cap` candles of a loaded data set."""
+    return d if len(d["c"]) <= cap else {k: v[-cap:] for k, v in d.items()}
+
+
+def _ca_load(ta, ticker, tf, cap=400):
+    """OHLCV lists for a ticker and timeframe (cached 10 s). The chart reading uses the newest 400 candles;
+    the AI tools ask for up to 1500 so they can test themselves on more history."""
     key = (ticker, tf)
     hit = _ca_cache.get(key)
     if hit and time.time() - hit[0] < 10:
-        return hit[1]
+        return _ca_cut(hit[1], cap)
     with _ca_cache_lock:
         hit = _ca_cache.get(key)
         if hit and time.time() - hit[0] < 10:
-            return hit[1]
+            return _ca_cut(hit[1], cap)
         df = ta.get_data(ticker, tf)
         if df is None or len(df) < 40:
             raise ValueError("Not enough price data for %s (%s)." % (ticker, tf))
@@ -1496,11 +1510,11 @@ def _ca_load(ta, ticker, tf):
             v.append(vv if vv == vv else 0.0)
         if len(c) < 40:
             raise ValueError("Not enough clean candles for %s (%s)." % (ticker, tf))
-        data = {"t": t[-400:], "o": o[-400:], "h": h[-400:], "l": l[-400:], "c": c[-400:], "v": v[-400:]}
+        data = {"t": t[-1500:], "o": o[-1500:], "h": h[-1500:], "l": l[-1500:], "c": c[-1500:], "v": v[-1500:]}
         if len(_ca_cache) > 40:
             _ca_cache.clear()
         _ca_cache[key] = (time.time(), data)
-        return data
+        return _ca_cut(data, cap)
 
 
 # ------------------------------------------------------------------ indicators (pure Python)
@@ -2364,6 +2378,1355 @@ window.addEventListener('resize',()=>{if(R)draw(R);});
 COACH_TOOLS += CA_TOOLS          # the Paper Coach can now call read_chart and compare_timeframes
 
 
+# ------------------------------------------------------------------ AI Tools (built in)
+# 69 analysis tools (trend, momentum, volatility, volume, price action, statistical) + 6 risk tools.
+# Each tool is tested on the chart's own history (entry next candle, exit after 10 candles, costs charged).
+# A tool only votes if it made money in BOTH the older and the newer part of the history. The combined result
+# is then tested on newer history that the tools were not picked on. Names here start with tt_ / TT_ / _tt.
+TT_VERSION = "1.0"
+TT_HORIZON = 10           # candles a test trade is held (entry at the next candle's open)
+TT_MIN_TOTAL = 16         # a tool needs at least this many separate test trades to be trusted
+TT_MIN_TEST = 6           # ... and this many in the held-back (newest) 40% of history
+TT_REG = []               # every tool registers itself here
+_tt_cache = {}
+_tt_lock = threading.Lock()
+_tt_hits = {}
+
+
+def _tt_tool(cat, tid, desc, event=False, warm=60, vol=False):
+    def deco(fn):
+        TT_REG.append({"id": tid, "cat": cat, "desc": desc, "event": event, "warm": warm, "vol": vol, "fn": fn})
+        return fn
+    return deco
+
+
+# ------------------------------------------------------------------ math helpers (pure Python)
+def _tt_ema(a, n):
+    k, out, e = 2.0 / (n + 1), [], None
+    for x in a:
+        e = x if e is None else x * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def _tt_sma(a, n):
+    out, s = [], 0.0
+    for i, x in enumerate(a):
+        s += x
+        if i >= n:
+            s -= a[i - n]
+        out.append(s / min(i + 1, n))
+    return out
+
+
+def _tt_std(a, n):
+    out, s, s2 = [], 0.0, 0.0
+    for i, x in enumerate(a):
+        s += x
+        s2 += x * x
+        if i >= n:
+            y = a[i - n]
+            s -= y
+            s2 -= y * y
+        m = min(i + 1, n)
+        mean = s / m
+        out.append(max(s2 / m - mean * mean, 0.0) ** 0.5)
+    return out
+
+
+def _tt_rmax(a, n):
+    dq, out = deque(), []
+    for i, x in enumerate(a):
+        while dq and a[dq[-1]] <= x:
+            dq.pop()
+        dq.append(i)
+        if dq[0] <= i - n:
+            dq.popleft()
+        out.append(a[dq[0]])
+    return out
+
+
+def _tt_rmin(a, n):
+    dq, out = deque(), []
+    for i, x in enumerate(a):
+        while dq and a[dq[-1]] >= x:
+            dq.pop()
+        dq.append(i)
+        if dq[0] <= i - n:
+            dq.popleft()
+        out.append(a[dq[0]])
+    return out
+
+
+def _tt_wma(a, n):
+    out, den = [], n * (n + 1) / 2.0
+    for i in range(len(a)):
+        if i < n - 1:
+            out.append(a[i])
+        else:
+            out.append(sum(a[i - n + 1 + j] * (j + 1) for j in range(n)) / den)
+    return out
+
+
+def _tt_atr(h, l, c, n=14):
+    tr = [h[0] - l[0]] + [max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])) for i in range(1, len(c))]
+    out, a = [], 0.0
+    for i, t in enumerate(tr):
+        a = sum(tr[:i + 1]) / (i + 1) if i < n else (a * (n - 1) + t) / n
+        out.append(a if a > 0 else 1e-9)
+    return out
+
+
+def _tt_rsi(c, n=14):
+    out, ag, al = [50.0], 0.0, 0.0
+    for i in range(1, len(c)):
+        d = c[i] - c[i - 1]
+        g, ls = max(d, 0.0), max(-d, 0.0)
+        if i <= n:
+            ag += g / n
+            al += ls / n
+            val = 50.0 if i < n else (100.0 if al == 0 and ag > 0 else 50.0 if al == 0 else 100 - 100 / (1 + ag / al))
+        else:
+            ag = (ag * (n - 1) + g) / n
+            al = (al * (n - 1) + ls) / n
+            val = 100.0 if al == 0 and ag > 0 else 50.0 if al == 0 else 100 - 100 / (1 + ag / al)
+        out.append(val)
+    return out
+
+
+def _tt_adx(h, l, c, n=14):
+    N = len(c)
+    pdm, mdm, tr = [0.0] * N, [0.0] * N, [0.0] * N
+    for i in range(1, N):
+        up, dn = h[i] - h[i - 1], l[i - 1] - l[i]
+        pdm[i] = up if up > dn and up > 0 else 0.0
+        mdm[i] = dn if dn > up and dn > 0 else 0.0
+        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+
+    def wilder(a):
+        out = [0.0] * N
+        if N <= n:
+            return out
+        out[n] = sum(a[1:n + 1])
+        for i in range(n + 1, N):
+            out[i] = out[i - 1] - out[i - 1] / n + a[i]
+        return out
+    at, p, m = wilder(tr), wilder(pdm), wilder(mdm)
+    pdi = [100 * p[i] / at[i] if at[i] > 0 else 0.0 for i in range(N)]
+    mdi = [100 * m[i] / at[i] if at[i] > 0 else 0.0 for i in range(N)]
+    dx = [100 * abs(pdi[i] - mdi[i]) / (pdi[i] + mdi[i]) if pdi[i] + mdi[i] > 0 else 0.0 for i in range(N)]
+    adx = [0.0] * N
+    if N >= 2 * n:
+        adx[2 * n - 1] = sum(dx[n:2 * n]) / n
+        for i in range(2 * n, N):
+            adx[i] = (adx[i - 1] * (n - 1) + dx[i]) / n
+    return adx, pdi, mdi
+
+
+def _tt_supertrend(h, l, c, n=10, m=3.0):
+    a, N = _tt_atr(h, l, c, n), len(c)
+    fu, fl, tr = [0.0] * N, [0.0] * N, [1] * N
+    for i in range(N):
+        hl2 = (h[i] + l[i]) / 2.0
+        bu, bl = hl2 + m * a[i], hl2 - m * a[i]
+        if i == 0:
+            fu[i], fl[i] = bu, bl
+            continue
+        fu[i] = bu if (bu < fu[i - 1] or c[i - 1] > fu[i - 1]) else fu[i - 1]
+        fl[i] = bl if (bl > fl[i - 1] or c[i - 1] < fl[i - 1]) else fl[i - 1]
+        if tr[i - 1] == 1:
+            tr[i] = -1 if c[i] < fl[i] else 1
+        else:
+            tr[i] = 1 if c[i] > fu[i] else -1
+    return tr
+
+
+def _tt_linreg(c, w=20):
+    N = len(c)
+    sl, end, sd, r2 = [0.0] * N, list(c), [0.0] * N, [0.0] * N
+    xs = list(range(w))
+    xm = (w - 1) / 2.0
+    sxx = sum((x - xm) ** 2 for x in xs)
+    for i in range(w - 1, N):
+        seg = c[i - w + 1:i + 1]
+        ym = sum(seg) / w
+        b = sum((x - xm) * (y - ym) for x, y in zip(xs, seg)) / sxx
+        a0 = ym - b * xm
+        ssr = sum((y - (a0 + b * x)) ** 2 for x, y in zip(xs, seg))
+        sst = sum((y - ym) ** 2 for y in seg)
+        sl[i], end[i], sd[i] = b, a0 + b * (w - 1), (ssr / w) ** 0.5
+        r2[i] = 1 - ssr / sst if sst > 0 else 0.0
+    return sl, end, sd, r2
+
+
+def _tt_ha(o, h, l, c):
+    hc = [(o[0] + h[0] + l[0] + c[0]) / 4.0]
+    ho = [(o[0] + c[0]) / 2.0]
+    for i in range(1, len(c)):
+        hc.append((o[i] + h[i] + l[i] + c[i]) / 4.0)
+        ho.append((ho[-1] + hc[-2]) / 2.0)
+    return ho, hc
+
+
+def _tt_er(c, n=20):
+    pre = [0.0]
+    for i in range(1, len(c)):
+        pre.append(pre[-1] + abs(c[i] - c[i - 1]))
+    out = []
+    for i in range(len(c)):
+        if i < n:
+            out.append(0.0)
+            continue
+        path = pre[i] - pre[i - n]
+        out.append(abs(c[i] - c[i - n]) / path if path > 0 else 0.0)
+    return out
+
+
+def _tt_kama(c, n=10):
+    out, fs, ss = [c[0]], 2 / 3.0, 2 / 31.0
+    for i in range(1, len(c)):
+        if i < n:
+            out.append(c[i])
+            continue
+        path = sum(abs(c[j] - c[j - 1]) for j in range(i - n + 1, i + 1))
+        er = abs(c[i] - c[i - n]) / path if path > 0 else 0.0
+        sc = (er * (fs - ss) + ss) ** 2
+        out.append(out[-1] + sc * (c[i] - out[-1]))
+    return out
+
+
+def _tt_cross(a, b):
+    return [0] + [1 if a[i] > b[i] and a[i - 1] <= b[i - 1] else -1 if a[i] < b[i] and a[i - 1] >= b[i - 1] else 0
+                  for i in range(1, len(a))]
+
+
+def _tt_cross_level(a, lo, hi):
+    """+1 when a rises back above `lo`, -1 when it falls back below `hi`."""
+    return [0] + [1 if a[i - 1] < lo <= a[i] else -1 if a[i - 1] > hi >= a[i] else 0 for i in range(1, len(a))]
+
+
+def _tt_edge(s):
+    """Turn a state list into events: only the first candle where the state starts."""
+    return [0] + [s[i] if s[i] != 0 and s[i] != s[i - 1] else 0 for i in range(1, len(s))]
+
+
+def _tt_sign(a, b):
+    return [1 if x > y else -1 if x < y else 0 for x, y in zip(a, b)]
+
+
+class _TT:
+    """One chart's data with cached indicators, shared by all tools."""
+
+    def __init__(self, d):
+        self.o, self.h, self.l, self.c, self.v = d["o"], d["h"], d["l"], d["c"], d["v"]
+        self.n = len(self.c)
+        recent = self.v[-100:]
+        self.has_vol = bool(recent) and sum(1 for x in recent if x > 0) >= 0.8 * len(recent)
+        self._m = {}
+
+    def memo(self, key, fn):
+        r = self._m.get(key)
+        if r is None:
+            r = fn()
+            self._m[key] = r
+        return r
+
+    def ema(self, n): return self.memo(("ema", n), lambda: _tt_ema(self.c, n))
+    def sma(self, n): return self.memo(("sma", n), lambda: _tt_sma(self.c, n))
+    def atr(self, n=14): return self.memo(("atr", n), lambda: _tt_atr(self.h, self.l, self.c, n))
+    def rsi(self, n=14): return self.memo(("rsi", n), lambda: _tt_rsi(self.c, n))
+    def hh(self, n): return self.memo(("hh", n), lambda: _tt_rmax(self.h, n))
+    def ll(self, n): return self.memo(("ll", n), lambda: _tt_rmin(self.l, n))
+    def adx(self): return self.memo("adx", lambda: _tt_adx(self.h, self.l, self.c))
+    def er(self, n=20): return self.memo(("er", n), lambda: _tt_er(self.c, n))
+    def linreg(self, w=20): return self.memo(("lr", w), lambda: _tt_linreg(self.c, w))
+    def ha(self): return self.memo("ha", lambda: _tt_ha(self.o, self.h, self.l, self.c))
+    def tp(self): return self.memo("tp", lambda: [(a + b + c) / 3.0 for a, b, c in zip(self.h, self.l, self.c)])
+
+    def macd(self):
+        def f():
+            m = [a - b for a, b in zip(_tt_ema(self.c, 12), _tt_ema(self.c, 26))]
+            s = _tt_ema(m, 9)
+            return m, s, [a - b for a, b in zip(m, s)]
+        return self.memo("macd", f)
+
+    def bb(self, n=20, k=2.0):
+        def f():
+            mid, sd = self.sma(n), _tt_std(self.c, n)
+            up = [m + k * s for m, s in zip(mid, sd)]
+            lo = [m - k * s for m, s in zip(mid, sd)]
+            width = [(u - w) / m if m else 0.0 for u, w, m in zip(up, lo, mid)]
+            return mid, up, lo, width, sd
+        return self.memo(("bb", n, k), f)
+
+    def stoch(self, n=14):
+        def f():
+            hh, ll = _tt_rmax(self.h, n), _tt_rmin(self.l, n)
+            k = [100.0 * (c - lo) / (hi - lo) if hi > lo else 50.0 for c, hi, lo in zip(self.c, hh, ll)]
+            return k, _tt_sma(k, 3)
+        return self.memo(("st", n), f)
+
+    def obv(self):
+        def f():
+            out, t = [0.0], 0.0
+            for i in range(1, self.n):
+                t += self.v[i] if self.c[i] > self.c[i - 1] else -self.v[i] if self.c[i] < self.c[i - 1] else 0.0
+                out.append(t)
+            return out
+        return self.memo("obv", f)
+
+    def mfm(self):
+        return self.memo("mfm", lambda: [((c - l) - (h - c)) / (h - l) if h > l else 0.0
+                                         for h, l, c in zip(self.h, self.l, self.c)])
+
+    def vwap(self, n=50):
+        def f():
+            pv = [t * v for t, v in zip(self.tp(), self.v)]
+            out, spv, sv = [], 0.0, 0.0
+            for i in range(self.n):
+                spv += pv[i]
+                sv += self.v[i]
+                if i >= n:
+                    spv -= pv[i - n]
+                    sv -= self.v[i - n]
+                out.append(spv / sv if sv > 0 else self.c[i])
+            return out
+        return self.memo(("vw", n), f)
+
+
+def _tt_body(x, i): return abs(x.c[i] - x.o[i])
+def _tt_rng(x, i): return x.h[i] - x.l[i]
+
+
+# ================================================================== TREND (20)
+@_tt_tool("trend", "ema_cross_9_21", "EMA 9 crosses EMA 21: short-term trend change", event=True)
+def _tt01(x): return _tt_cross(x.ema(9), x.ema(21))
+
+@_tt_tool("trend", "ema_cross_20_50", "EMA 20 crosses EMA 50: medium trend change", event=True)
+def _tt02(x): return _tt_cross(x.ema(20), x.ema(50))
+
+@_tt_tool("trend", "ema_cross_50_200", "EMA 50 crosses EMA 200 (golden / death cross): major trend change", event=True, warm=220)
+def _tt03(x): return _tt_cross(x.ema(50), x.ema(200))
+
+@_tt_tool("trend", "sma_cross_10_30", "SMA 10 crosses SMA 30", event=True)
+def _tt04(x): return _tt_cross(x.sma(10), x.sma(30))
+
+@_tt_tool("trend", "price_vs_ema20", "Price above / below EMA 20")
+def _tt05(x): return _tt_sign(x.c, x.ema(20))
+
+@_tt_tool("trend", "price_vs_ema50", "Price above / below EMA 50")
+def _tt06(x): return _tt_sign(x.c, x.ema(50))
+
+@_tt_tool("trend", "price_vs_ema200", "Price above / below EMA 200 (long-term trend filter)", warm=210)
+def _tt07(x): return _tt_sign(x.c, x.ema(200))
+
+@_tt_tool("trend", "ema_stack_8_21_55", "EMAs 8 > 21 > 55 (or the reverse): clean trend alignment")
+def _tt08(x):
+    a, b, c = x.ema(8), x.ema(21), x.ema(55)
+    return [1 if a[i] > b[i] > c[i] else -1 if a[i] < b[i] < c[i] else 0 for i in range(x.n)]
+
+@_tt_tool("trend", "macd_signal_cross", "MACD line crosses its signal line", event=True)
+def _tt09(x):
+    m, s, _ = x.macd()
+    return _tt_cross(m, s)
+
+@_tt_tool("trend", "macd_above_zero", "MACD line above / below zero")
+def _tt10(x): return _tt_sign(x.macd()[0], [0.0] * x.n)
+
+@_tt_tool("trend", "adx_di_trend", "ADX above 20 and +DI / -DI show the direction", warm=40)
+def _tt11(x):
+    adx, p, m = x.adx()
+    return [1 if adx[i] > 20 and p[i] > m[i] else -1 if adx[i] > 20 and m[i] > p[i] else 0 for i in range(x.n)]
+
+@_tt_tool("trend", "supertrend_10_3", "Supertrend (ATR 10, x3) direction")
+def _tt12(x): return x.memo("stdir", lambda: _tt_supertrend(x.h, x.l, x.c))
+
+@_tt_tool("trend", "aroon_25", "Aroon 25: which came more recently, the high or the low")
+def _tt13(x):
+    n, out = 25, [0] * x.n
+    for i in range(n, x.n):
+        wh, wl = x.h[i - n:i + 1], x.l[i - n:i + 1]
+        up = 100.0 * wh.index(max(wh)) / n
+        dn = 100.0 * wl.index(min(wl)) / n
+        out[i] = 1 if up > 70 and dn < 30 else -1 if dn > 70 and up < 30 else 0
+    return out
+
+@_tt_tool("trend", "donchian_20_break", "Close breaks the 20-candle high / low", event=True)
+def _tt14(x):
+    hi, lo, c = x.hh(20), x.ll(20), x.c
+    return [0, 0] + [1 if c[i] > hi[i - 1] and not c[i - 1] > hi[i - 2] else -1 if c[i] < lo[i - 1] and not c[i - 1] < lo[i - 2] else 0
+                     for i in range(2, x.n)]
+
+@_tt_tool("trend", "donchian_55_break", "Close breaks the 55-candle high / low (slow breakout)", event=True, warm=70)
+def _tt15(x):
+    hi, lo, c = x.hh(55), x.ll(55), x.c
+    return [0, 0] + [1 if c[i] > hi[i - 1] and not c[i - 1] > hi[i - 2] else -1 if c[i] < lo[i - 1] and not c[i - 1] < lo[i - 2] else 0
+                     for i in range(2, x.n)]
+
+@_tt_tool("trend", "ichimoku_cloud", "Ichimoku: price outside the cloud and Tenkan vs Kijun agree", warm=90)
+def _tt16(x):
+    h, l, c = x.h, x.l, x.c
+    ten = [(a + b) / 2.0 for a, b in zip(_tt_rmax(h, 9), _tt_rmin(l, 9))]
+    kij = [(a + b) / 2.0 for a, b in zip(_tt_rmax(h, 26), _tt_rmin(l, 26))]
+    sa = [(a + b) / 2.0 for a, b in zip(ten, kij)]
+    sb = [(a + b) / 2.0 for a, b in zip(_tt_rmax(h, 52), _tt_rmin(l, 52))]
+    out = [0] * x.n
+    for i in range(80, x.n):
+        top, bot = max(sa[i - 26], sb[i - 26]), min(sa[i - 26], sb[i - 26])
+        out[i] = 1 if c[i] > top and ten[i] > kij[i] else -1 if c[i] < bot and ten[i] < kij[i] else 0
+    return out
+
+@_tt_tool("trend", "linreg_slope_20", "20-candle regression line rising / falling clearly (R2 above 0.5)")
+def _tt17(x):
+    sl, _, _, r2 = x.linreg(20)
+    a = x.atr()
+    return [1 if sl[i] * 19 / a[i] > 1.0 and r2[i] > 0.5 else -1 if sl[i] * 19 / a[i] < -1.0 and r2[i] > 0.5 else 0
+            for i in range(x.n)]
+
+@_tt_tool("trend", "hull_ma_slope", "Hull moving average (21) slope, two candles in a row")
+def _tt18(x):
+    w1, w2 = _tt_wma(x.c, 10), _tt_wma(x.c, 21)
+    hma = _tt_wma([2 * a - b for a, b in zip(w1, w2)], 4)
+    return [0, 0] + [1 if hma[i] > hma[i - 1] > hma[i - 2] else -1 if hma[i] < hma[i - 1] < hma[i - 2] else 0
+                     for i in range(2, x.n)]
+
+@_tt_tool("trend", "vwap_trend_50", "Price vs 50-candle VWAP, and VWAP rising / falling", vol=True)
+def _tt19(x):
+    vw = x.vwap(50)
+    return [0] + [1 if x.c[i] > vw[i] and vw[i] > vw[i - 1] else -1 if x.c[i] < vw[i] and vw[i] < vw[i - 1] else 0
+                  for i in range(1, x.n)]
+
+@_tt_tool("trend", "heikin_ashi_trend", "Three Heikin-Ashi candles in the same colour")
+def _tt20(x):
+    ho, hc = x.ha()
+    return [0, 0] + [1 if all(hc[j] > ho[j] for j in (i, i - 1, i - 2)) else -1 if all(hc[j] < ho[j] for j in (i, i - 1, i - 2)) else 0
+                     for i in range(2, x.n)]
+
+
+# ================================================================== MOMENTUM (13)
+@_tt_tool("momentum", "rsi_trend_55_45", "RSI above 55 (bullish) / below 45 (bearish)")
+def _tt21(x): return [1 if r > 55 else -1 if r < 45 else 0 for r in x.rsi()]
+
+@_tt_tool("momentum", "rsi_reversion_30_70", "RSI turns back up from below 30 / down from above 70", event=True)
+def _tt22(x):
+    r = x.rsi()
+    return [0] + [1 if r[i - 1] < 30 and r[i] > r[i - 1] else -1 if r[i - 1] > 70 and r[i] < r[i - 1] else 0
+                  for i in range(1, x.n)]
+
+@_tt_tool("momentum", "rsi_cross_50", "RSI crosses 50", event=True)
+def _tt23(x):
+    r = x.rsi()
+    return _tt_cross(r, [50.0] * x.n)
+
+@_tt_tool("momentum", "rsi2_pullback", "RSI(2) extreme against the 200 EMA trend: buy dips in uptrends, sell rallies in downtrends", event=True, warm=210)
+def _tt24(x):
+    r2, e, c = _tt_rsi(x.c, 2), x.ema(200), x.c
+    return _tt_edge([1 if r2[i] < 10 and c[i] > e[i] else -1 if r2[i] > 90 and c[i] < e[i] else 0 for i in range(x.n)])
+
+@_tt_tool("momentum", "stoch_extreme_cross", "Stochastic %K crosses %D inside the oversold / overbought zone", event=True)
+def _tt25(x):
+    k, d = x.stoch()
+    cr = _tt_cross(k, d)
+    return [1 if cr[i] == 1 and k[i] < 25 else -1 if cr[i] == -1 and k[i] > 75 else 0 for i in range(x.n)]
+
+@_tt_tool("momentum", "cci_extreme_reversal", "CCI(20) comes back inside +-100", event=True)
+def _tt26(x):
+    tp = x.tp()
+    sm = _tt_sma(tp, 20)
+    cci = [0.0] * x.n
+    for i in range(19, x.n):
+        md = sum(abs(tp[j] - sm[i]) for j in range(i - 19, i + 1)) / 20.0
+        cci[i] = (tp[i] - sm[i]) / (0.015 * md) if md > 0 else 0.0
+    x._m["cci"] = cci
+    return _tt_cross_level(cci, -100.0, 100.0)
+
+@_tt_tool("momentum", "cci_zero_cross", "CCI(20) crosses zero", event=True)
+def _tt27(x):
+    cci = x._m.get("cci")
+    if cci is None:
+        _tt26(x)
+        cci = x._m["cci"]
+    return _tt_cross(cci, [0.0] * x.n)
+
+@_tt_tool("momentum", "williams_r_reversal", "Williams %R(14) leaves the extreme zone", event=True)
+def _tt28(x):
+    hh, ll = _tt_rmax(x.h, 14), _tt_rmin(x.l, 14)
+    wr = [-100.0 * (hi - c) / (hi - lo) if hi > lo else -50.0 for c, hi, lo in zip(x.c, hh, ll)]
+    return _tt_cross_level(wr, -80.0, -20.0)
+
+@_tt_tool("momentum", "roc_10_atr", "10-candle move larger than 1 ATR")
+def _tt29(x):
+    a, c = x.atr(), x.c
+    return [0] * 10 + [1 if (c[i] - c[i - 10]) / a[i] > 1.0 else -1 if (c[i] - c[i - 10]) / a[i] < -1.0 else 0
+                       for i in range(10, x.n)]
+
+@_tt_tool("momentum", "tsmom_50", "Time-series momentum: 50-candle move larger than 3 ATR", warm=60)
+def _tt30(x):
+    a, c = x.atr(), x.c
+    return [0] * 50 + [1 if (c[i] - c[i - 50]) / a[i] > 3.0 else -1 if (c[i] - c[i - 50]) / a[i] < -3.0 else 0
+                       for i in range(50, x.n)]
+
+@_tt_tool("momentum", "awesome_osc_zero", "Awesome Oscillator crosses zero", event=True, warm=60)
+def _tt31(x):
+    mp = [(h + l) / 2.0 for h, l in zip(x.h, x.l)]
+    ao = [a - b for a, b in zip(_tt_sma(mp, 5), _tt_sma(mp, 34))]
+    return _tt_cross(ao, [0.0] * x.n)
+
+@_tt_tool("momentum", "macd_hist_turn", "MACD histogram ticks back up while negative / down while positive", event=True)
+def _tt32(x):
+    hs = x.macd()[2]
+    return [0, 0] + [1 if hs[i - 1] < 0 and hs[i] > hs[i - 1] and hs[i - 1] <= hs[i - 2]
+                     else -1 if hs[i - 1] > 0 and hs[i] < hs[i - 1] and hs[i - 1] >= hs[i - 2] else 0 for i in range(2, x.n)]
+
+@_tt_tool("momentum", "momentum_20_atr", "20-candle move larger than 3.5 ATR")
+def _tt33(x):
+    a, c = x.atr(), x.c
+    return [0] * 20 + [1 if (c[i] - c[i - 20]) / a[i] > 3.5 else -1 if (c[i] - c[i - 20]) / a[i] < -3.5 else 0
+                       for i in range(20, x.n)]
+
+
+# ================================================================== VOLATILITY (6)
+@_tt_tool("volatility", "bb_reversion", "Close returns inside the Bollinger band after closing outside", event=True)
+def _tt34(x):
+    _, up, lo, _, _ = x.bb()
+    c = x.c
+    return [0] + [1 if c[i - 1] < lo[i - 1] and c[i] >= lo[i] else -1 if c[i - 1] > up[i - 1] and c[i] <= up[i] else 0
+                  for i in range(1, x.n)]
+
+@_tt_tool("volatility", "bb_breakout", "Close breaks out of the Bollinger band while the bands widen", event=True)
+def _tt35(x):
+    _, up, lo, w, _ = x.bb()
+    c = x.c
+    return [0] + [1 if c[i] > up[i] and c[i - 1] <= up[i - 1] and w[i] > w[i - 1] else
+                  -1 if c[i] < lo[i] and c[i - 1] >= lo[i - 1] and w[i] > w[i - 1] else 0 for i in range(1, x.n)]
+
+@_tt_tool("volatility", "bb_squeeze_break", "Breakout from the tightest Bollinger squeeze of the last 50 candles", event=True, warm=70)
+def _tt36(x):
+    _, up, lo, w, _ = x.bb()
+    mn, c = _tt_rmin(w, 50), x.c
+    return [0, 0] + [1 if w[i - 1] <= mn[i - 1] * 1.1 and c[i] > up[i] else -1 if w[i - 1] <= mn[i - 1] * 1.1 and c[i] < lo[i] else 0
+                     for i in range(2, x.n)]
+
+@_tt_tool("volatility", "keltner_breakout", "Close breaks the Keltner channel (EMA 20 +- 2 ATR)", event=True)
+def _tt37(x):
+    mid, a, c = x.ema(20), x.atr(10), x.c
+    up = [m + 2 * v for m, v in zip(mid, a)]
+    lo = [m - 2 * v for m, v in zip(mid, a)]
+    return [0] + [1 if c[i] > up[i] and c[i - 1] <= up[i - 1] else -1 if c[i] < lo[i] and c[i - 1] >= lo[i - 1] else 0
+                  for i in range(1, x.n)]
+
+@_tt_tool("volatility", "atr_expansion_candle", "A candle much bigger than normal, closing near its high / low", event=True)
+def _tt38(x):
+    a, out = x.atr(), [0] * x.n
+    for i in range(1, x.n):
+        r = _tt_rng(x, i)
+        if r > 1.8 * a[i - 1] and r > 0:
+            pos = (x.c[i] - x.l[i]) / r
+            out[i] = 1 if pos > 0.7 and x.c[i] > x.o[i] else -1 if pos < 0.3 and x.c[i] < x.o[i] else 0
+    return out
+
+@_tt_tool("volatility", "nr7_break", "Breakout after the narrowest-range candle of 7", event=True)
+def _tt39(x):
+    out = [0] * x.n
+    for i in range(8, x.n):
+        rs = [_tt_rng(x, j) for j in range(i - 7, i)]
+        if rs[-1] <= min(rs):
+            out[i] = 1 if x.c[i] > x.h[i - 1] else -1 if x.c[i] < x.l[i - 1] else 0
+    return out
+
+
+# ================================================================== VOLUME (8)  (tools show 0 if the symbol has no volume)
+@_tt_tool("volume", "obv_trend", "On-balance volume above / below its 20-candle average", vol=True)
+def _tt40(x): return _tt_sign(x.obv(), _tt_sma(x.obv(), 20))
+
+@_tt_tool("volume", "obv_breakout", "On-balance volume makes a new 20-candle high / low", event=True, vol=True)
+def _tt41(x):
+    o_, hi, lo = x.obv(), None, None
+    hi, lo = _tt_rmax(o_, 20), _tt_rmin(o_, 20)
+    return [0, 0] + [1 if o_[i] > hi[i - 1] and not o_[i - 1] > hi[i - 2] else -1 if o_[i] < lo[i - 1] and not o_[i - 1] < lo[i - 2] else 0
+                     for i in range(2, x.n)]
+
+@_tt_tool("volume", "cmf_20", "Chaikin money flow above +0.05 / below -0.05", vol=True)
+def _tt42(x):
+    mv = [m * v for m, v in zip(x.mfm(), x.v)]
+    out, s1, s2 = [], 0.0, 0.0
+    for i in range(x.n):
+        s1 += mv[i]
+        s2 += x.v[i]
+        if i >= 20:
+            s1 -= mv[i - 20]
+            s2 -= x.v[i - 20]
+        cmf = s1 / s2 if s2 > 0 else 0.0
+        out.append(1 if cmf > 0.05 else -1 if cmf < -0.05 else 0)
+    return out
+
+@_tt_tool("volume", "mfi_extreme", "Money flow index leaves oversold (20) / overbought (80)", event=True, vol=True)
+def _tt43(x):
+    tp = x.tp()
+    pos, neg = [0.0] * x.n, [0.0] * x.n
+    for i in range(1, x.n):
+        f = tp[i] * x.v[i]
+        if tp[i] > tp[i - 1]:
+            pos[i] = f
+        elif tp[i] < tp[i - 1]:
+            neg[i] = f
+    mfi, sp, sn = [50.0] * x.n, 0.0, 0.0
+    for i in range(x.n):
+        sp += pos[i]
+        sn += neg[i]
+        if i >= 14:
+            sp -= pos[i - 14]
+            sn -= neg[i - 14]
+        mfi[i] = 100.0 if sn == 0 and sp > 0 else 50.0 if sn == 0 else 100 - 100 / (1 + sp / sn)
+    return _tt_cross_level(mfi, 20.0, 80.0)
+
+@_tt_tool("volume", "volume_spike_dir", "Volume above 2x average on a strong candle: follow its direction", event=True, vol=True)
+def _tt44(x):
+    av, a, out = _tt_sma(x.v, 20), x.atr(), [0] * x.n
+    for i in range(21, x.n):
+        if av[i - 1] > 0 and x.v[i] > 2 * av[i - 1] and _tt_body(x, i) > 0.5 * a[i - 1]:
+            out[i] = 1 if x.c[i] > x.o[i] else -1
+    return out
+
+@_tt_tool("volume", "vwap_reversion", "Price stretched more than 2 ATR from VWAP: expect a pull back", event=True, vol=True)
+def _tt45(x):
+    vw, a = x.vwap(50), x.atr()
+    return _tt_edge([1 if (x.c[i] - vw[i]) / a[i] < -2 else -1 if (x.c[i] - vw[i]) / a[i] > 2 else 0 for i in range(x.n)])
+
+@_tt_tool("volume", "accdist_trend", "Accumulation / distribution line above / below its 20-candle average", vol=True)
+def _tt46(x):
+    ad, t = [], 0.0
+    for m, v in zip(x.mfm(), x.v):
+        t += m * v
+        ad.append(t)
+    return _tt_sign(ad, _tt_sma(ad, 20))
+
+@_tt_tool("volume", "force_index_13", "Force index (13 EMA) above / below zero", vol=True)
+def _tt47(x):
+    fi = [0.0] + [(x.c[i] - x.c[i - 1]) * x.v[i] for i in range(1, x.n)]
+    return _tt_sign(_tt_ema(fi, 13), [0.0] * x.n)
+
+
+# ================================================================== PRICE ACTION (12)
+@_tt_tool("price_action", "engulfing", "Bullish / bearish engulfing candle", event=True)
+def _tt48(x):
+    a, out = x.atr(), [0] * x.n
+    for i in range(1, x.n):
+        if x.c[i - 1] < x.o[i - 1] and x.c[i] > x.o[i] and x.o[i] <= x.c[i - 1] and x.c[i] >= x.o[i - 1] and _tt_body(x, i) > 0.5 * a[i - 1]:
+            out[i] = 1
+        elif x.c[i - 1] > x.o[i - 1] and x.c[i] < x.o[i] and x.o[i] >= x.c[i - 1] and x.c[i] <= x.o[i - 1] and _tt_body(x, i) > 0.5 * a[i - 1]:
+            out[i] = -1
+    return out
+
+@_tt_tool("price_action", "hammer_star", "Hammer after a drop / shooting star after a rise", event=True)
+def _tt49(x):
+    a, out = x.atr(), [0] * x.n
+    for i in range(4, x.n):
+        r, b = _tt_rng(x, i), max(_tt_body(x, i), 0.1 * _tt_rng(x, i))
+        if r < 0.8 * a[i - 1]:
+            continue
+        lw, uw = min(x.o[i], x.c[i]) - x.l[i], x.h[i] - max(x.o[i], x.c[i])
+        if lw >= 2 * b and uw <= 0.3 * r and x.c[i - 1] < x.c[i - 4]:
+            out[i] = 1
+        elif uw >= 2 * b and lw <= 0.3 * r and x.c[i - 1] > x.c[i - 4]:
+            out[i] = -1
+    return out
+
+@_tt_tool("price_action", "morning_evening_star", "Three-candle morning / evening star reversal", event=True)
+def _tt50(x):
+    a, out = x.atr(), [0] * x.n
+    for i in range(2, x.n):
+        b0, b1 = _tt_body(x, i - 2), _tt_body(x, i - 1)
+        if x.o[i - 2] - x.c[i - 2] >= 0.6 * a[i - 2] and b1 <= 0.4 * b0 and x.c[i] > x.o[i] and x.c[i] > (x.o[i - 2] + x.c[i - 2]) / 2:
+            out[i] = 1
+        elif x.c[i - 2] - x.o[i - 2] >= 0.6 * a[i - 2] and b1 <= 0.4 * b0 and x.c[i] < x.o[i] and x.c[i] < (x.o[i - 2] + x.c[i - 2]) / 2:
+            out[i] = -1
+    return out
+
+@_tt_tool("price_action", "inside_bar_break", "Break of an inside bar", event=True)
+def _tt51(x):
+    out = [0] * x.n
+    for i in range(2, x.n):
+        if x.h[i - 1] <= x.h[i - 2] and x.l[i - 1] >= x.l[i - 2]:
+            out[i] = 1 if x.c[i] > x.h[i - 1] else -1 if x.c[i] < x.l[i - 1] else 0
+    return out
+
+@_tt_tool("price_action", "three_soldiers_crows", "Three white soldiers / three black crows", event=True)
+def _tt52(x):
+    out = [0] * x.n
+    for i in range(3, x.n):
+        up = all(x.c[j] > x.o[j] and x.c[j] > x.c[j - 1] and (x.c[j] - x.l[j]) > 0.6 * max(_tt_rng(x, j), 1e-12) for j in (i, i - 1, i - 2))
+        dn = all(x.c[j] < x.o[j] and x.c[j] < x.c[j - 1] and (x.h[j] - x.c[j]) > 0.6 * max(_tt_rng(x, j), 1e-12) for j in (i, i - 1, i - 2))
+        out[i] = 1 if up else -1 if dn else 0
+    return _tt_edge(out)
+
+@_tt_tool("price_action", "outside_bar_close", "Outside bar closing in its top / bottom quarter", event=True)
+def _tt53(x):
+    out = [0] * x.n
+    for i in range(1, x.n):
+        r = _tt_rng(x, i)
+        if r > 0 and x.h[i] > x.h[i - 1] and x.l[i] < x.l[i - 1]:
+            pos = (x.c[i] - x.l[i]) / r
+            out[i] = 1 if pos > 0.75 else -1 if pos < 0.25 else 0
+    return out
+
+@_tt_tool("price_action", "swing_structure", "Higher highs + higher lows (or lower lows + lower highs)", warm=40)
+def _tt54(x):
+    k, out, hs, ls = 3, [0] * x.n, [], []
+    for i in range(x.n):
+        j = i - k
+        if j >= k:
+            if x.h[j] > max(x.h[j - k:j]) and x.h[j] >= max(x.h[j + 1:j + k + 1]):
+                hs.append(x.h[j])
+            if x.l[j] < min(x.l[j - k:j]) and x.l[j] <= min(x.l[j + 1:j + k + 1]):
+                ls.append(x.l[j])
+        if len(hs) >= 2 and len(ls) >= 2:
+            out[i] = 1 if hs[-1] > hs[-2] and ls[-1] > ls[-2] else -1 if hs[-1] < hs[-2] and ls[-1] < ls[-2] else 0
+    return out
+
+@_tt_tool("price_action", "pullback_to_ema20", "Pullback touches EMA 20 inside a trend and bounces", event=True, warm=60)
+def _tt55(x):
+    e20, e50, out = x.ema(20), x.ema(50), [0] * x.n
+    for i in range(6, x.n):
+        if e20[i] > e50[i] and e50[i] > e50[i - 5] and x.l[i] <= e20[i] < x.c[i] and x.c[i] > x.o[i]:
+            out[i] = 1
+        elif e20[i] < e50[i] and e50[i] < e50[i - 5] and x.h[i] >= e20[i] > x.c[i] and x.c[i] < x.o[i]:
+            out[i] = -1
+    return out
+
+@_tt_tool("price_action", "failed_breakout", "Price breaks the 20-candle high / low, then closes back inside (trap)", event=True)
+def _tt56(x):
+    hi, lo, out = x.hh(20), x.ll(20), [0] * x.n
+    for i in range(3, x.n):
+        if x.c[i - 1] > hi[i - 2] and x.c[i] < hi[i - 2]:
+            out[i] = -1
+        elif x.c[i - 1] < lo[i - 2] and x.c[i] > lo[i - 2]:
+            out[i] = 1
+    return out
+
+@_tt_tool("price_action", "close_location_run", "Three candles in a row closing in the top / bottom quarter of their range")
+def _tt57(x):
+    def loc(i):
+        r = _tt_rng(x, i)
+        return (x.c[i] - x.l[i]) / r if r > 0 else 0.5
+    return [0, 0] + [1 if all(loc(j) > 0.75 for j in (i, i - 1, i - 2)) else -1 if all(loc(j) < 0.25 for j in (i, i - 1, i - 2)) else 0
+                     for i in range(2, x.n)]
+
+@_tt_tool("price_action", "gap_follow", "Opening gap larger than 0.5 ATR that holds", event=True)
+def _tt58(x):
+    a, out = x.atr(), [0] * x.n
+    for i in range(1, x.n):
+        g = x.o[i] - x.c[i - 1]
+        if g > 0.5 * a[i - 1] and x.c[i] > x.o[i]:
+            out[i] = 1
+        elif g < -0.5 * a[i - 1] and x.c[i] < x.o[i]:
+            out[i] = -1
+    return out
+
+@_tt_tool("price_action", "pin_bar_at_extreme", "Pin bar at a fresh 20-candle low / high", event=True)
+def _tt59(x):
+    hi, lo, out = x.hh(20), x.ll(20), [0] * x.n
+    for i in range(21, x.n):
+        r, b = _tt_rng(x, i), max(_tt_body(x, i), 0.1 * _tt_rng(x, i))
+        if r <= 0:
+            continue
+        lw, uw = min(x.o[i], x.c[i]) - x.l[i], x.h[i] - max(x.o[i], x.c[i])
+        if lw >= 2 * b and x.l[i] <= lo[i - 1] and (x.c[i] - x.l[i]) / r > 0.5:
+            out[i] = 1
+        elif uw >= 2 * b and x.h[i] >= hi[i - 1] and (x.h[i] - x.c[i]) / r > 0.5:
+            out[i] = -1
+    return out
+
+
+# ================================================================== STATISTICAL / REGIME (10)
+@_tt_tool("statistical", "zscore_reversion_20", "Price comes back inside +-2 standard deviations of its 20-candle mean", event=True)
+def _tt60(x):
+    mid, _, _, _, sd = x.bb()
+    z = [(c - m) / s if s > 0 else 0.0 for c, m, s in zip(x.c, mid, sd)]
+    return _tt_cross_level(z, -2.0, 2.0)
+
+@_tt_tool("statistical", "efficiency_ratio_trend", "Kaufman efficiency ratio above 0.35: the move is clean, follow it")
+def _tt61(x):
+    er, c = x.er(20), x.c
+    return [0] * 20 + [(1 if c[i] > c[i - 20] else -1) if er[i] > 0.35 else 0 for i in range(20, x.n)]
+
+@_tt_tool("statistical", "kama_slope", "Kaufman adaptive moving average: price and slope agree")
+def _tt62(x):
+    k = _tt_kama(x.c)
+    return [0] + [1 if x.c[i] > k[i] and k[i] > k[i - 1] else -1 if x.c[i] < k[i] and k[i] < k[i - 1] else 0 for i in range(1, x.n)]
+
+@_tt_tool("statistical", "linreg_channel_reversion", "Price returns inside the 2-sigma regression channel", event=True, warm=40)
+def _tt63(x):
+    _, end, sd, _ = x.linreg(20)
+    c = x.c
+    return [0] + [1 if c[i - 1] < end[i - 1] - 2 * sd[i - 1] and c[i] >= end[i] - 2 * sd[i] else
+                  -1 if c[i - 1] > end[i - 1] + 2 * sd[i - 1] and c[i] <= end[i] + 2 * sd[i] else 0 for i in range(1, x.n)]
+
+@_tt_tool("statistical", "return_autocorr", "Candles tend to continue (positive autocorrelation) or reverse (negative)", warm=60)
+def _tt64(x):
+    r = [0.0] + [x.c[i] / x.c[i - 1] - 1 for i in range(1, x.n)]
+    out, w = [0] * x.n, 30
+    for i in range(w + 1, x.n):
+        a, b = r[i - w:i], r[i - w - 1:i - 1]
+        ma, mb = sum(a) / w, sum(b) / w
+        va, vb = sum((v - ma) ** 2 for v in a), sum((v - mb) ** 2 for v in b)
+        if va > 0 and vb > 0:
+            ac = sum((p - ma) * (q - mb) for p, q in zip(a, b)) / (va * vb) ** 0.5
+            s = 1 if r[i] > 0 else -1 if r[i] < 0 else 0
+            out[i] = s if ac > 0.25 else -s if ac < -0.25 else 0
+    return out
+
+@_tt_tool("statistical", "consecutive_closes_reversal", "Four closes in a row against the 200 EMA trend: expect the trend to resume", event=True, warm=210)
+def _tt65(x):
+    e, c, out = x.ema(200), x.c, [0] * x.n
+    for i in range(4, x.n):
+        if c[i] > e[i] and all(c[j] < c[j - 1] for j in range(i - 3, i + 1)):
+            out[i] = 1
+        elif c[i] < e[i] and all(c[j] > c[j - 1] for j in range(i - 3, i + 1)):
+            out[i] = -1
+    return out
+
+@_tt_tool("statistical", "range_position_reversion", "Price at the very bottom / top of its 50-candle range with a stretched RSI", event=True, warm=60)
+def _tt66(x):
+    hi, lo, r, c = x.hh(50), x.ll(50), x.rsi(), x.c
+    s = []
+    for i in range(x.n):
+        rg = hi[i] - lo[i]
+        pos = (c[i] - lo[i]) / rg if rg > 0 else 0.5
+        s.append(1 if pos < 0.05 and r[i] < 35 else -1 if pos > 0.95 and r[i] > 65 else 0)
+    return _tt_edge(s)
+
+@_tt_tool("statistical", "trend_pullback_rsi", "RSI dips below 40 (or rallies above 60) inside a trend and turns", event=True, warm=70)
+def _tt67(x):
+    e50, r, out = x.ema(50), x.rsi(), [0] * x.n
+    for i in range(11, x.n):
+        if e50[i] > e50[i - 10] and r[i - 1] < 40 and r[i] > r[i - 1]:
+            out[i] = 1
+        elif e50[i] < e50[i - 10] and r[i - 1] > 60 and r[i] < r[i - 1]:
+            out[i] = -1
+    return out
+
+@_tt_tool("statistical", "chop_reversion", "In a range (ADX below 18) fade the Bollinger band", event=True, warm=60)
+def _tt68(x):
+    adx, c = x.adx()[0], x.c
+    _, up, lo, _, _ = x.bb()
+    return [0] + [1 if adx[i] < 18 and c[i - 1] < lo[i - 1] and c[i] >= lo[i] else
+                  -1 if adx[i] < 18 and c[i - 1] > up[i - 1] and c[i] <= up[i] else 0 for i in range(1, x.n)]
+
+@_tt_tool("statistical", "trend_in_trend", "ADX above 25 and EMA 50 rising / falling with price on the same side", warm=60)
+def _tt69(x):
+    adx, e, c = x.adx()[0], x.ema(50), x.c
+    return [0] * 5 + [1 if adx[i] > 25 and e[i] > e[i - 5] and c[i] > e[i] else -1 if adx[i] > 25 and e[i] < e[i - 5] and c[i] < e[i] else 0
+                      for i in range(5, x.n)]
+
+
+# ------------------------------------------------------------------ the 6 risk tools (calculators, they decide how much / whether)
+def tt_kelly(p, avg_win, avg_loss):
+    """Kelly fraction from a hit rate and average win / loss. Used only as a cap (quarter Kelly)."""
+    if avg_win <= 0 or avg_loss <= 0:
+        return 0.0
+    return max(0.0, p - (1.0 - p) / (avg_win / avg_loss))
+
+
+def tt_ruin(p, rr, risk_pct, trades=150, sims=800):
+    """Rough chance of losing half the account within `trades` trades (small simulation, fixed seed)."""
+    rng, r, hit = random.Random(7), risk_pct / 100.0, 0
+    for _ in range(sims):
+        eq = 1.0
+        for _ in range(trades):
+            eq *= (1 + r * rr) if rng.random() < p else (1 - r)
+            if eq <= 0.5:
+                hit += 1
+                break
+    return hit / float(sims)
+
+
+def _tt_regime(x):
+    """Risk tool: is the market trending or choppy, calm or wild? Gives a size multiplier."""
+    adx, er = x.adx()[0][-1], x.er(20)[-1]
+    a, c = x.atr(), x.c
+    cur = a[-1] / c[-1]
+    recent = [a[i] / c[i] for i in range(max(0, x.n - 250), x.n)]
+    rank = sum(1 for v in recent if v <= cur) / float(len(recent))
+    state = "trending" if adx > 25 and er > 0.3 else "choppy" if adx < 18 and er < 0.2 else "mixed"
+    vol = "wild" if rank > 0.9 else "quiet" if rank < 0.15 else "normal"
+    mult, notes = 1.0, []
+    if vol == "wild":
+        mult *= 0.5
+        notes.append("Volatility is in its top 10% of the recent past: size cut in half.")
+    if state == "choppy":
+        mult *= 0.7
+        notes.append("The market is choppy (no clean trend): size reduced, trend signals are less reliable.")
+    if x.has_vol:
+        av = sum(x.v[-22:-2]) / 20.0
+        if av > 0 and x.v[-2] < 0.5 * av:
+            mult *= 0.8
+            notes.append("Volume is thin: size reduced.")
+    return {"trend_state": state, "volatility_state": vol, "adx": round(adx, 1), "efficiency": round(er, 2),
+            "atr_percent": round(cur * 100, 2), "volatility_rank": round(rank, 2),
+            "size_multiplier": round(mult, 2), "notes": notes}
+
+
+# ------------------------------------------------------------------ evidence: does each tool actually work on THIS chart?
+def _tt_events(sig, x, warm):
+    """Separate test trades (never overlapping): enter at the next open, exit H candles later, result in ATR units after costs."""
+    H, a, ev, nxt = TT_HORIZON, x.atr(), [], warm
+    for i in range(warm, x.n - H - 1):
+        s = sig[i]
+        if s == 0 or i < nxt:
+            continue
+        entry, exitp = x.o[i + 1], x.c[i + H]
+        if entry <= 0:
+            continue
+        cost = 2 * FEE_PCT / 100.0 * entry / a[i]
+        ev.append((i, s * (exitp - entry) / a[i] - cost))
+        nxt = i + H
+    return ev
+
+
+def _tt_stats(ev, split):
+    def agg(lst):
+        n = len(lst)
+        if n == 0:
+            return {"n": 0, "hit": 0.0, "mean": 0.0, "t": 0.0}
+        m = sum(lst) / n
+        sd = (sum((v - m) ** 2 for v in lst) / (n - 1)) ** 0.5 if n > 1 else 0.0
+        return {"n": n, "hit": sum(1 for v in lst if v > 0) / float(n), "mean": m,
+                "t": (m / (sd / n ** 0.5)) if sd > 0 else 0.0}
+    all_, tr, te = [m for _, m in ev], [m for i, m in ev if i < split], [m for i, m in ev if i >= split]
+    return agg(all_), agg(tr), agg(te)
+
+
+def _tt_cur(sig, i, event):
+    s = sig[i]
+    if s == 0 and event and i > 0:
+        s = sig[i - 1]
+    return s
+
+
+def _tt_decide(sel, i):
+    """Weighted vote of the selected tools at candle i -> (direction, active tools, agreement, coverage)."""
+    tw = sum(w for _, _, w in sel)
+    if tw <= 0:
+        return 0, 0, 0.0, 0.0
+    sc = aw = 0.0
+    an = 0
+    for sig, ev, w in sel:
+        s = _tt_cur(sig, i, ev)
+        if s:
+            sc += w * s
+            aw += w
+            an += 1
+    if an < 3 or sc == 0:
+        return 0, an, 0.0, 0.0
+    d = 1 if sc > 0 else -1
+    agree = sum(w for sig, ev, w in sel if _tt_cur(sig, i, ev) == d) / aw
+    cov = aw / tw
+    return (d if agree >= 0.7 and cov >= 0.2 else 0), an, agree, cov
+
+
+def _tt_core(ta, ticker, tf):
+    """Run every tool on the chart's history (cached 90 s). The slow part of a report."""
+    key = (ticker, tf)
+    hit = _tt_cache.get(key)
+    if hit and time.time() - hit[0] < 90:
+        return hit[1]
+    with _tt_lock:
+        hit = _tt_cache.get(key)
+        if hit and time.time() - hit[0] < 90:
+            return hit[1]
+        d = _ca_load(ta, ticker, tf, cap=1500)
+        if len(d["c"]) < 150:
+            raise ValueError("Not enough history for %s (%s): %d candles, need at least 150." % (ticker, tf, len(d["c"])))
+        x = _TT(d)
+        n, H = x.n, TT_HORIZON
+        split = 60 + int(0.6 * (n - H - 1 - 60))
+        rows, errors = [], []
+        for t in TT_REG:
+            note = ""
+            try:
+                if t["vol"] and not x.has_vol:
+                    sig, note = [0] * n, "no volume data for this symbol"
+                else:
+                    sig = t["fn"](x)
+                    if len(sig) != n:
+                        raise ValueError("length")
+            except Exception as e:
+                sig, note = [0] * n, "tool error"
+                errors.append("%s: %s" % (t["id"], str(e)[:60]))
+            ev = _tt_events(sig, x, t["warm"]) if not note else []
+            a_, tr_, te_ = _tt_stats(ev, split)
+            valid = (a_["n"] >= TT_MIN_TOTAL and te_["n"] >= TT_MIN_TEST and tr_["mean"] > 0 and te_["mean"] > 0 and a_["t"] >= 1.65)
+            trainok = (tr_["n"] >= 6 and tr_["mean"] > 0 and tr_["t"] >= 1.0)
+            rows.append({"t": t, "sig": sig, "note": note, "all": a_, "train": tr_, "test": te_, "valid": valid, "trainok": trainok})
+
+        live = [(r["sig"], r["t"]["event"], min(r["all"]["t"], 4.0)) for r in rows if r["valid"]]
+        d_live, an, agree, cov = _tt_decide(live, n - 1)
+
+        # honest check: pick tools using only the OLDER 60% of history, then trade the newer 40% with them
+        train_sel = [(r["sig"], r["t"]["event"], min(r["train"]["t"], 4.0)) for r in rows if r["trainok"]]
+        base_long, i, nxt, oos = [], split, split, []
+        for i in range(split, n - H - 1):
+            if i < nxt:
+                continue
+            dd = _tt_decide(train_sel, i)[0] if train_sel else 0
+            entry = x.o[i + 1]
+            cost = 2 * FEE_PCT / 100.0 * entry / x.atr()[i]
+            if dd:
+                oos.append(dd * (x.c[i + H] - entry) / x.atr()[i] - cost)
+                nxt = i + H
+        j = split
+        while j < n - H - 1:
+            base_long.append((x.c[j + H] - x.o[j + 1]) / x.atr()[j])
+            j += H
+        wins, losses = [m for m in oos if m > 0], [-m for m in oos if m <= 0]
+        pf = (sum(wins) / sum(losses)) if losses and sum(losses) > 0 else (99.0 if wins else 0.0)
+        o_n, o_mean = len(oos), (sum(oos) / len(oos) if oos else 0.0)
+        o_hit = (len(wins) / float(o_n)) if o_n else 0.0
+        proven = o_n >= 12 and o_mean > 0.1 and pf >= 1.2
+        baseline = sum(base_long) / len(base_long) if base_long else 0.0
+        if not train_sel:
+            verdict = "No tool proved itself on the older history, so there is nothing to test on the newer history."
+        elif o_n < 12:
+            verdict = "Only %d out-of-sample trades: too few to prove an edge." % o_n
+        elif proven:
+            verdict = "Out of sample the combined tools averaged %+.2f ATR per trade after costs (%.0f%% wins, profit factor %.1f)." % (o_mean, o_hit * 100, pf)
+        else:
+            verdict = "Out of sample the combined tools did NOT make money (%+.2f ATR per trade, profit factor %.1f). No proven edge." % (o_mean, pf)
+
+        core = {"x": None, "rows": rows, "errors": errors, "bars": n, "split": split, "price": x.c[-1], "atr": x.atr()[-1],
+                "live": {"dir": d_live, "active": an, "agree": agree, "coverage": cov, "validated": len(live)},
+                "oos": {"selected": len(train_sel), "n": o_n, "hit": o_hit, "mean_atr": o_mean, "profit_factor": pf,
+                        "baseline_always_long_mean": baseline, "edge_proven": proven, "verdict": verdict,
+                        "avg_win": (sum(wins) / len(wins) if wins else 0.0), "avg_loss": (sum(losses) / len(losses) if losses else 0.0)},
+                "regime": _tt_regime(x), "has_vol": x.has_vol}
+        if len(_tt_cache) > 12:
+            _tt_cache.clear()
+        _tt_cache[key] = (time.time(), core)
+        return core
+
+
+def tt_run(ta, sym, tf, capital=10000.0, risk_pct=1.0, leverage=1.0):
+    """The full report: every tool's reading, the combined decision, the honest check, and a sized plan."""
+    ticker = ta.resolve_symbol(sym)
+    core = _tt_core(ta, ticker, tf)
+    n, price, a = core["bars"], core["price"], core["atr"]
+    rows, live, oos, reg = core["rows"], core["live"], core["oos"], core["regime"]
+
+    tools, cats, votes = [], {}, []
+    for r in rows:
+        t = r["t"]
+        cur = _tt_cur(r["sig"], n - 1, t["event"])
+        w = min(r["all"]["t"], 4.0) if r["valid"] else 0.0
+        tools.append({"id": t["id"], "cat": t["cat"], "desc": t["desc"], "event": t["event"], "signal": cur,
+                      "n": r["all"]["n"], "hit": round(r["all"]["hit"], 2), "mean": round(r["all"]["mean"], 3),
+                      "t": round(r["all"]["t"], 2), "train_mean": round(r["train"]["mean"], 3),
+                      "test_mean": round(r["test"]["mean"], 3), "test_n": r["test"]["n"],
+                      "validated": r["valid"], "note": r["note"]})
+        c = cats.setdefault(t["cat"], {"tools": 0, "validated": 0, "buy": 0, "sell": 0})
+        c["tools"] += 1
+        if r["valid"]:
+            c["validated"] += 1
+            if cur > 0:
+                c["buy"] += 1
+            elif cur < 0:
+                c["sell"] += 1
+            if cur:
+                votes.append({"tool": t["id"], "cat": t["cat"], "signal": "BUY" if cur > 0 else "SELL", "weight": round(w, 2),
+                              "hit": round(r["all"]["hit"], 2), "test_mean": round(r["test"]["mean"], 3), "n": r["all"]["n"]})
+    votes.sort(key=lambda v: -v["weight"])
+
+    warnings = list(reg["notes"])
+    if core["errors"]:
+        warnings.append("%d tool(s) failed to run and were skipped." % len(core["errors"]))
+    if not core["has_vol"]:
+        warnings.append("This symbol has no volume data, so the 8 volume tools are off.")
+    if n < 600:
+        warnings.append("Only %d candles of history: tools have few test trades, so fewer can prove themselves. A longer timeframe or more history gives better proof." % n)
+    warnings.append("With %d tools tested, a few will look good by pure luck. That is why the combined result is also tested on newer history the tools were not picked on." % len(TT_REG))
+
+    # chart agent as one more independent opinion
+    ca_bias, ca_conf, ca_scen = None, None, None
+    try:
+        R = ca_read_chart(ta, sym, tf, mtf=False)
+        if R:
+            ca_bias, ca_conf, ca_scen = R["bias"], R["confidence"], R["scenario"]
+    except Exception:
+        pass
+
+    d, why = live["dir"], []
+    if live["validated"] == 0:
+        why.append("No tool has proven itself on this chart yet.")
+    elif d == 0:
+        why.append("The proven tools do not agree enough right now (%d active, %.0f%% agreement)." % (live["active"], live["agree"] * 100))
+    if d and ca_bias:
+        opp = (d > 0 and ca_bias.endswith("BEARISH")) or (d < 0 and ca_bias.endswith("BULLISH"))
+        if opp:
+            why.append("The Chart Agent reads %s, which disagrees with the tools. Standing aside." % ca_bias)
+            d = 0
+    proven = oos["edge_proven"]
+    if d == 0:
+        decision = "WAIT"
+    elif proven:
+        decision = "BUY" if d > 0 else "SELL"
+    else:
+        decision = "LEAN BUY" if d > 0 else "LEAN SELL"
+        why.append("The combined tools have no out-of-sample proof on this chart, so this is a small paper-test idea only.")
+    if decision in ("BUY", "SELL"):
+        conf = "high" if live["agree"] >= 0.8 and live["active"] >= 6 and ca_bias and not ca_bias.startswith("NEUTRAL") else "medium"
+    else:
+        conf = "low"
+
+    plan, kelly, ruin = None, None, None
+    if decision != "WAIT":
+        long_ = d > 0
+        dist = 1.5 * a
+        if ca_scen and ca_scen.get("invalidation") and ca_scen.get("direction") == ("up" if long_ else "down"):
+            alt = abs(price - ca_scen["invalidation"])
+            if 0.8 * a <= alt <= 3 * a:
+                dist = alt
+        entry = price
+        stop = entry - dist if long_ else entry + dist
+        t1 = entry + 1.5 * dist if long_ else entry - 1.5 * dist
+        t2 = entry + 3 * dist if long_ else entry - 3 * dist
+        risk_use = risk_pct
+        if oos["n"] >= 15 and oos["avg_win"] > 0 and oos["avg_loss"] > 0:
+            kf = tt_kelly(oos["hit"], oos["avg_win"], oos["avg_loss"])
+            kelly = round(kf, 3)
+            risk_use = min(risk_use, max(0.1, 25.0 * kf))        # quarter Kelly, as a percent
+            ruin = round(tt_ruin(oos["hit"], oos["avg_win"] / oos["avg_loss"], risk_use), 3)
+        elif not proven:
+            risk_use = min(risk_use, 0.5)
+        if decision.startswith("LEAN"):
+            risk_use = min(risk_use, 0.5)
+        risk_use = round(risk_use * reg["size_multiplier"], 3)
+        risk_money = capital * risk_use / 100.0
+        qty = risk_money / dist if dist > 0 else 0.0
+        if qty * entry > capital * leverage:
+            qty = capital * leverage / entry
+        plan = {"side": "BUY" if long_ else "SELL", "entry": round(entry, 6), "stop": round(stop, 6), "target1": round(t1, 6),
+                "target2": round(t2, 6), "stop_distance_atr": round(dist / a, 2), "risk_percent_used": risk_use,
+                "risk_money": round(qty * dist, 2), "quantity": round(qty, 6), "position_value": round(qty * entry, 2),
+                "reward_to_risk_t1": 1.5, "reward_to_risk_t2": 3.0}
+
+    rep = {"symbol": sym.strip().upper(), "ticker": ticker, "timeframe": tf, "bars": n, "price": round(price, 6), "atr": round(a, 6),
+           "decision": decision, "confidence": conf, "reasons": why,
+           "tools_total": len(TT_REG), "tools_with_data": sum(1 for r in rows if not r["note"]), "tools_validated": live["validated"],
+           "tools_active_now": live["active"], "agreement": round(live["agree"], 2),
+           "risk_tools": ["position_size", "stop_and_targets", "kelly_size_cap", "risk_of_ruin", "regime_filter", "chart_agent_confirmation"],
+           "by_category": cats, "top_votes": votes[:12], "tools": tools, "oos": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in oos.items()},
+           "regime": reg, "chart_agent": {"bias": ca_bias, "confidence": ca_conf}, "plan": plan, "kelly_fraction": kelly,
+           "chance_of_losing_half_in_150_trades": ruin, "warnings": warnings}
+    rep["summary"] = _tt_summary(rep)
+    return rep
+
+
+def _tt_summary(r):
+    L = ["%s %s: %s (confidence %s)." % (r["symbol"], r["timeframe"], r["decision"], r["confidence"]),
+         "%d of %d tools have proven themselves on this chart; %d of them have a signal now, %.0f%% agreeing." % (
+             r["tools_validated"], r["tools_total"], r["tools_active_now"], r["agreement"] * 100)]
+    L += r["reasons"][:3]
+    L.append("Honest check: " + r["oos"]["verdict"])
+    if r["chart_agent"]["bias"]:
+        L.append("Chart Agent: %s (%s)." % (r["chart_agent"]["bias"], r["chart_agent"]["confidence"]))
+    p = r["plan"]
+    if p:
+        L.append("Plan: %s at %s, stop %s, target 1 %s, target 2 %s. Size %s (risk %.2f%% = %s money)." % (
+            p["side"], p["entry"], p["stop"], p["target1"], p["target2"], p["quantity"], p["risk_percent_used"], p["risk_money"]))
+    for w in r["warnings"][:2]:
+        L.append("Careful: " + w)
+    L.append("No tool set can guarantee profit. This is paper trading, not financial advice.")
+    return "\n".join(L)
+
+
+# ------------------------------------------------------------------ the coach's two meta-tools
+TT_TOOLS = [
+    {"type": "function", "function": {
+        "name": "run_all_tools",
+        "description": "Run all 69 analysis tools (trend, momentum, volatility, volume, price action, statistical) on a symbol. "
+                       "Each tool is tested on the chart's own history; only proven tools vote. Returns the decision, how many tools "
+                       "agree, an honest out-of-sample check, the regime and a sized trade plan.",
+        "parameters": {"type": "object", "properties": {
+            "symbol": {"type": "string", "description": "e.g. btc, eth, nifty, reliance, eurusd, gold"},
+            "timeframe": {"type": "string", "enum": ["5m", "15m", "30m", "1h", "1d", "1wk"]},
+            "capital": {"type": "number"}, "risk_percent": {"type": "number"}}, "required": ["symbol"]}}},
+    {"type": "function", "function": {
+        "name": "explain_tool",
+        "description": "Explain one of the analysis tools by name (for example rsi_reversion_30_70) and, if a symbol is given, "
+                       "how it has performed on that chart.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "symbol": {"type": "string"},
+            "timeframe": {"type": "string", "enum": ["5m", "15m", "30m", "1h", "1d", "1wk"]}}, "required": ["name"]}}}]
+
+
+def _tt_compact(rep):
+    out = {k: rep[k] for k in ("symbol", "timeframe", "price", "decision", "confidence", "reasons", "tools_total",
+                               "tools_validated", "tools_active_now", "agreement", "oos", "regime", "chart_agent", "plan",
+                               "kelly_fraction", "chance_of_losing_half_in_150_trades", "by_category")}
+    out["top_votes"] = rep["top_votes"][:8]
+    out["warnings"] = rep["warnings"][:3]
+    s = json.dumps(out, separators=(",", ":"))
+    if len(s) > 3400:
+        out["top_votes"], out["by_category"] = rep["top_votes"][:4], {}
+    return out
+
+
+def _tt_coach_tool(ta, call, cfg, used):
+    try:
+        name = call["function"]["name"]
+        args = json.loads(call["function"].get("arguments") or "{}")
+        tf = args.get("timeframe") or cfg.get("tf", "15m")
+        if name == "run_all_tools":
+            sym = str(args.get("symbol", "")).strip()
+            if not sym or len(sym) > 20 or tf not in ta.TIMEFRAMES:
+                return {"error": "Bad symbol or timeframe."}
+            cap = float(args.get("capital") or cfg.get("capital") or 10000)
+            risk = float(args.get("risk_percent") or cfg.get("risk") or 1.0)
+            used.append("run all tools %s %s" % (sym.upper(), tf))
+            return _tt_compact(tt_run(ta, sym, tf, max(100.0, min(cap, 1e9)), max(0.1, min(risk, 5.0)), float(cfg.get("leverage", 1) or 1)))
+        if name == "explain_tool":
+            q = str(args.get("name", "")).strip().lower()
+            hit = [t for t in TT_REG if t["id"] == q] or [t for t in TT_REG if q and q in t["id"]]
+            if not hit:
+                return {"error": "No such tool.", "available": [t["id"] for t in TT_REG][:80]}
+            t = hit[0]
+            res = {"tool": t["id"], "category": t["cat"], "what_it_does": t["desc"],
+                   "type": "event (fires on one candle)" if t["event"] else "state (on while the condition holds)"}
+            sym = str(args.get("symbol", "")).strip()
+            if sym and len(sym) <= 20 and tf in ta.TIMEFRAMES:
+                row = next((r for r in tt_run(ta, sym, tf)["tools"] if r["id"] == t["id"]), None)
+                if row:
+                    res["on_this_chart"] = {k: row[k] for k in ("signal", "n", "hit", "mean", "t", "test_mean", "validated")}
+                used.append("explain tool %s %s" % (t["id"], sym.upper()))
+            return res
+        return {"error": "Unknown tool."}
+    except Exception as e:
+        return {"error": str(e)[:150]}
+
+
+# ------------------------------------------------------------------ page + routes
+def _tt_limited(limit=8, window=60):
+    ip = request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote_addr
+    now = time.time()
+    if len(_tt_hits) > 200:
+        _tt_hits.clear()
+    q = _tt_hits.setdefault(ip, deque())
+    while q and now - q[0] > window:
+        q.popleft()
+    if len(q) >= limit:
+        return True
+    q.append(now)
+    return False
+
+
+def tt_register(app, authorized, ta):
+    @app.get("/ai-tools")
+    def tt_page():
+        return TT_PAGE
+
+    @app.post("/api/aitools/run")
+    def tt_api_run():
+        d = request.get_json(silent=True) or {}
+        if not authorized(d.get("password")):
+            return jsonify(error="Wrong password"), 401
+        if _tt_limited():
+            return jsonify(error="Too many runs. Wait a minute."), 429
+        sym, tf = str(d.get("symbol", "")).strip(), d.get("tf", "15m")
+        if not sym or len(sym) > 20 or tf not in ta.TIMEFRAMES:
+            return jsonify(error="Bad symbol or timeframe."), 400
+        cap = _num(d, "capital", 10000.0, 100.0, 1e9)
+        risk = _num(d, "risk", 1.0, 0.1, 5.0)
+        lev = _num(d, "leverage", 1.0, 1.0, 20.0)
+        try:
+            rep = tt_run(ta, sym, tf, cap, risk, lev)
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
+        except Exception as e:
+            return jsonify(error="Could not run the tools: %s" % str(e)[:100]), 502
+        return jsonify(report=rep)
+
+
+TT_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Tools</title>
+<style>
+:root{--bg:#0d1030;--card:#171b45;--line:#2a2f6b;--txt:#e8eaff;--mut:#9aa0d6;--up:#2fd18b;--dn:#ff5a5f;--acc:#ff7a1a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:14px}h1{font-size:21px;margin:2px 0}.sub{color:var(--mut);font-size:13px;margin:0 0 12px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px}.bar div{display:flex;flex-direction:column}
+label{font-size:11px;color:var(--mut);margin-bottom:2px}
+input,select{background:var(--card);color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit}
+button{border:0;border-radius:10px;padding:9px 14px;font:inherit;font-weight:600;color:#fff;background:#3a42a8;cursor:pointer}button.go{background:var(--acc)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:12px}
+.big{font-size:28px;font-weight:800}.up{color:var(--up)}.dn{color:var(--dn)}.nu{color:#c9ccf5}.warn{color:#ffcf6b}.err{color:var(--dn)}
+.k{color:var(--mut);font-size:12px;margin-top:10px;text-transform:uppercase;letter-spacing:.04em}
+ul{margin:4px 0 0;padding-left:18px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line)}
+th{color:var(--mut);font-weight:600;cursor:pointer}.pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px}
+.ok{background:#12452f;color:#7ff0b8}.no{background:#2b2f5e;color:#9aa0d6}.scroll{max-height:420px;overflow:auto}
+</style></head><body><div class="wrap">
+<h1>AI Tools</h1>
+<p class="sub">69 analysis tools + 6 risk tools. Every tool is tested on this chart's own history. Only tools that proved themselves vote, and the combined result is checked on newer history. Paper trading only. No tool set can guarantee profit.</p>
+<div class="bar">
+ <div><label>Password</label><input type="password" id="pw" style="width:110px"></div>
+ <div><label>Symbol</label><input id="sym" value="btc" style="width:100px"></div>
+ <div><label>Timeframe</label><select id="tf"><option>5m</option><option selected>15m</option><option>30m</option><option>1h</option><option>1d</option><option>1wk</option></select></div>
+ <div><label>Capital</label><input id="cap" value="10000" style="width:100px"></div>
+ <div><label>Risk % per trade</label><input id="risk" value="1" style="width:80px"></div>
+ <div><label>Leverage</label><input id="lev" value="1" style="width:70px"></div>
+ <button class="go" id="run">Run all tools</button>
+</div>
+<div id="msg" class="warn"></div><div id="out"></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+try{$('pw').value=sessionStorage.getItem('ppw')||sessionStorage.getItem('ca_pw')||'';}catch(e){}
+function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e;}
+function sec(p,title,lines,cls){p.appendChild(el('div','k',title));const u=el('ul');(lines.length?lines:['none']).forEach(t=>u.appendChild(el('li',cls||'',t)));p.appendChild(u);}
+let REP=null,sortKey='t',onlyValid=false;
+function render(r){
+  REP=r;const o=$('out');o.textContent='';
+  const c1=el('div','card');const cls=r.decision.indexOf('BUY')>=0?'up':r.decision.indexOf('SELL')>=0?'dn':'nu';
+  c1.appendChild(el('div','big '+cls,r.decision));
+  c1.appendChild(el('div','sub',r.symbol+' '+r.timeframe+' | price '+r.price+' | confidence '+r.confidence+' | '+r.bars+' candles | '+r.tools_validated+' of '+r.tools_total+' tools proven | '+r.tools_active_now+' active now | '+Math.round(r.agreement*100)+'% agree'));
+  sec(c1,'Why',r.reasons);sec(c1,'Honest check (newer history the tools were not picked on)',[r.oos.verdict,'Trades: '+r.oos.n+' | wins '+Math.round(r.oos.hit*100)+'% | average '+r.oos.mean_atr+' ATR | profit factor '+r.oos.profit_factor+' | simply always buying averaged '+r.oos.baseline_always_long_mean+' ATR']);
+  if(r.chart_agent.bias)sec(c1,'Chart Agent',[r.chart_agent.bias+' ('+r.chart_agent.confidence+')']);
+  o.appendChild(c1);
+  const g=el('div','grid');
+  if(r.plan){const p=r.plan,c=el('div','card');sec(c,'Trade plan (paper)',[p.side+' at '+p.entry,'Stop '+p.stop+' ('+p.stop_distance_atr+' ATR)','Target 1 '+p.target1+' (1.5 to 1)','Target 2 '+p.target2+' (3 to 1)','Quantity '+p.quantity+' = '+p.position_value+' money','Money at risk '+p.risk_money+' ('+p.risk_percent_used+'% of capital)'].concat(r.chance_of_losing_half_in_150_trades!=null?['Rough chance of losing half the account in 150 trades at this risk: '+Math.round(r.chance_of_losing_half_in_150_trades*100)+'%']:[]));g.appendChild(c);}
+  const rc=el('div','card');sec(rc,'Market regime',['Trend: '+r.regime.trend_state+' (ADX '+r.regime.adx+')','Volatility: '+r.regime.volatility_state+' (ATR '+r.regime.atr_percent+'% of price)','Size multiplier: '+r.regime.size_multiplier].concat(r.regime.notes));g.appendChild(rc);
+  const vc=el('div','card');sec(vc,'Strongest proven votes now',r.top_votes.map(v=>v.signal+' - '+v.tool+' ('+v.cat+', weight '+v.weight+', won '+Math.round(v.hit*100)+'% of '+v.n+')'));g.appendChild(vc);
+  const cc=el('div','card');sec(cc,'By category',Object.keys(r.by_category).map(k=>{const x=r.by_category[k];return k+': '+x.validated+' of '+x.tools+' proven, now '+x.buy+' buy / '+x.sell+' sell';}));g.appendChild(cc);
+  o.appendChild(g);
+  if(r.warnings.length){const w=el('div','card');sec(w,'Careful',r.warnings,'warn');o.appendChild(w);}
+  const tc=el('div','card');tc.appendChild(el('div','k','All tools'));
+  const lab=el('label');lab.style.cssText='display:inline-flex;gap:6px;align-items:center;margin:6px 0';const cb=el('input');cb.type='checkbox';cb.checked=onlyValid;cb.onchange=()=>{onlyValid=cb.checked;render(REP);};lab.appendChild(cb);lab.appendChild(document.createTextNode('only proven tools'));tc.appendChild(lab);
+  const sc=el('div','scroll');const tb=el('table');const hr=el('tr');
+  [['id','Tool'],['cat','Type'],['signal','Now'],['n','Trades'],['hit','Won'],['mean','Avg ATR'],['t','t-stat'],['test_mean','Newer avg'],['validated','Proven']].forEach(([k,n])=>{const th=el('th',null,n);th.onclick=()=>{sortKey=k;render(REP);};hr.appendChild(th);});
+  tb.appendChild(hr);
+  let rows=r.tools.slice().sort((a,b)=>sortKey==='id'||sortKey==='cat'?String(a[sortKey]).localeCompare(String(b[sortKey])):(+b[sortKey])-(+a[sortKey]));
+  if(onlyValid)rows=rows.filter(x=>x.validated);
+  rows.forEach(x=>{const tr=el('tr');tr.title=x.desc+(x.note?' ('+x.note+')':'');
+    [x.id,x.cat,x.signal>0?'BUY':x.signal<0?'SELL':'-',x.n,Math.round(x.hit*100)+'%',x.mean,x.t,x.test_mean].forEach((v,i)=>{const td=el('td',i===2?(x.signal>0?'up':x.signal<0?'dn':''):'',v);tr.appendChild(td);});
+    const td=el('td');td.appendChild(el('span','pill '+(x.validated?'ok':'no'),x.validated?'proven':(x.note?'off':'not proven')));tr.appendChild(td);tb.appendChild(tr);});
+  sc.appendChild(tb);tc.appendChild(sc);o.appendChild(tc);
+}
+async function run(){
+  $('msg').className='warn';$('msg').textContent='Running 69 tools on the chart history... this can take a few seconds.';
+  try{sessionStorage.setItem('ppw',$('pw').value);}catch(e){}
+  const r=await fetch('/api/aitools/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('pw').value,symbol:$('sym').value,tf:$('tf').value,capital:$('cap').value,risk:$('risk').value,leverage:$('lev').value})});
+  let j;try{j=await r.json();}catch(e){j={error:'Bad reply ('+r.status+')'};}
+  if(!r.ok||j.error){$('msg').className='err';$('msg').textContent=j.error||('Error '+r.status);return;}
+  $('msg').textContent='';render(j.report);
+}
+$('run').onclick=run;
+</script></body></html>
+"""
+
+COACH_TOOLS += TT_TOOLS          # the Paper Coach can now call run_all_tools and explain_tool
+
+
 # ------------------------------------------------------------------ routes
 def register(app, authorized, live_signal, parse_money, ta):
     global _live, _ta, STATE
@@ -2371,6 +3734,8 @@ def register(app, authorized, live_signal, parse_money, ta):
     STATE = _load()
     if "ca_page" not in app.view_functions:        # Chart Agent routes (safe if registered twice)
         ca_register(app, authorized, ta)
+    if "tt_page" not in app.view_functions:        # AI Tools routes (safe if registered twice)
+        tt_register(app, authorized, ta)
 
     def guard(d):
         return authorized(d.get("password"))
@@ -2908,7 +4273,7 @@ PAGE = r"""<!doctype html>
   <label class="chk"><input id="abck" type="checkbox" checked> Keep an automatic backup in this browser, and restore it by itself if Render forgets the data</label>
   <p class="note" id="abinfo"></p>
 </section>
-<p class="note"><a href="/chart-agent" style="color:#9ec1ff">Open the Chart Agent (smart chart reading)</a></p>
+<p class="note"><a href="/chart-agent" style="color:#9ec1ff">Open the Chart Agent (smart chart reading)</a> | <a href="/ai-tools" style="color:#9ec1ff">Open AI Tools (69 tools + risk tools)</a></p>
 <p class="note" id="ver"></p>
 <p class="note">Paper results are not a promise of real results. Real markets have gaps, delays and bigger slippage. Not financial advice.</p>
 <script>
