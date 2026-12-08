@@ -33,7 +33,7 @@ Tools
   - Chart Agent (built in): reads the chart like an analyst (structure, levels, candle patterns, breakout,
     divergence, EMAs, momentum, volume, bigger timeframe) and explains it; page /chart-agent; the Paper Coach
     uses it too (tools read_chart and compare_timeframes)
-  - AI Tools (built in): 69 analysis tools + 6 risk tools. Every tool is tested on the chart's own history, only
+  - AI Tools (built in): 76 analysis tools + 6 risk tools. Every tool is tested on the chart's own history, only
     proven tools vote, the combined result is checked on newer history, then a sized plan is made; page /ai-tools;
     the Paper Coach can call run_all_tools and explain_tool
   - Strategy lab: tests the rules on past data for each symbol, after estimated costs
@@ -69,7 +69,7 @@ HTF = {"5m": "1h", "15m": "1h", "30m": "1h", "1h": "1d", "1d": "1wk", "1wk": Non
 DEFAULTS = {"max_open": 3, "daily_loss_r": 3.0, "max_group": 2, "max_risk_pct": 3.0,
             "streak_n": 3, "cooldown_min": 60, "max_dd_r": 10.0, "mtf": True,
             "trail": False, "time_stop_bars": 20, "min_evidence": 0,
-            "use_model": True, "use_ai": True, "min_votes": 0}
+            "use_model": True, "use_ai": True, "min_votes": 0, "max_cost_r": 0.25, "tools_gate": "agree"}
 
 _lock = threading.RLock()
 _lab_lock = threading.Lock()
@@ -280,7 +280,10 @@ def _manage_open(t, price):
         if sign * (new_stop - t["stop"]) > 0:
             t["stop"] = new_stop
     if sign * (price - t["stop"]) <= 0:                       # stop-loss / break-even / trailing stop
-        _book(t, t["qty_left"], price)
+        gap = abs(price - t["stop"])
+        dist = abs(t["entry"] - t["stop0"]) or 1e-12
+        fill = t["stop"] if gap <= dist else price            # a huge gap fills at the real (worse) price
+        _book(t, t["qty_left"], fill)
         if t["be"]:
             _finish(t, "trailing stop" if t.get("trail") else "break-even stop")
         else:
@@ -512,6 +515,14 @@ def _enrich(d, cfg):
             d["ai"] = _ai_opinion(d, cfg["tf"])
         except Exception:
             d["ai"] = None
+    d["tools"] = None
+    if cfg.get("tools_gate", "agree") != "off":               # the AI Tools (all tools + agents) give their opinion
+        try:
+            rep = tt_run(_ta, d["symbol"], cfg["tf"], cfg.get("capital") or 10000.0, cfg.get("risk") or 1.0,
+                         cfg.get("leverage") or 1.0)
+            d["tools"] = {"decision": rep["decision"], "confidence": rep["confidence"]}
+        except Exception:
+            d["tools"] = None
 
 
 def _ai_tools_view():
@@ -584,11 +595,11 @@ def _scorecard():
     recent = [{"symbol": p["symbol"], "side": p["side"], "status": p["status"], "entry": p["entry"],
                "stop": p["stop"], "t1": p["t1"], "htf_ok": p.get("htf_ok", False),
                "consensus": cons(p), "blocked": p.get("blocked"), "model_p": p.get("model_p"), "ai_verdict": p.get("ai_verdict"),
-               "ai_conf": p.get("ai_conf"), "ai_reason": p.get("ai_reason"),
+               "ai_conf": p.get("ai_conf"), "ai_reason": p.get("ai_reason"), "tools_dec": p.get("tools_dec"),
                "age_min": int((time.time() - p["created"]) // 60)} for p in preds[-12:]][::-1]
     by_votes = [dict(_pred_group([p for p in preds if cons(p) == k]), votes=k) for k in (1, 2, 3, 4)]
     voters = []
-    for key, label in (("htf", "Higher timeframe"), ("model", "Edge model"), ("ai", "AI second opinion")):
+    for key, label in (("htf", "Higher timeframe"), ("model", "Edge model"), ("ai", "AI second opinion"), ("tools", "AI Tools (76 tools)")):
         def vote(p, key=key):
             v = (p.get("votes") or {}).get(key) if p.get("votes") else (bool(p.get("htf_ok")) if key == "htf" else None)
             return v
@@ -645,9 +656,12 @@ def _pred_create(d, price):
     model, ai = d.get("model"), d.get("ai")
     model_yes = bool(model and model["p"] >= max(model["thr"], be_call))
     ai_yes = bool(ai and ai.get("verdict") == "agree" and ai.get("confidence") in ("medium", "high"))
+    tl = d.get("tools")
+    tools_yes = None if not tl else (tl["decision"].endswith("BUY") if side == "LONG" else tl["decision"].endswith("SELL"))
     consensus = 1 + int(htf_ok) + int(model_yes) + int(ai_yes)
     STATE["preds"].append({
-        "votes": {"htf": htf_ok, "model": model_yes if model else None, "ai": ai_yes if ai else None},
+        "votes": {"htf": htf_ok, "model": model_yes if model else None, "ai": ai_yes if ai else None, "tools": tools_yes},
+        "tools_dec": tl["decision"] if tl else None,
         "consensus": consensus, "model_p": round(model["p"], 3) if model else None,
         "ai_verdict": ai.get("verdict") if ai else None, "ai_conf": ai.get("confidence") if ai else None,
         "ai_reason": ai.get("reason") if ai else None,
@@ -832,6 +846,26 @@ def _handle(d):
         if cp is None or cp.get("consensus", 1) < mv:
             _block(sym, "only %d of 4 opinions agree (rule needs %d)" % (cp.get("consensus", 1) if cp else 0, mv))
             return
+    mc = _c("max_cost_r")
+    if mc:                                                    # fees must not eat the trade
+        ent = price if decision.endswith("NOW") else d["entry"]
+        dist = abs(ent - d["stop"])
+        if dist > 0:
+            cost_r = 2 * FEE_PCT / 100.0 * ent / dist
+            if cost_r > mc:
+                _block(sym, "costs too high: fees would take %.2fR of a %.2fR limit (stop too close to price)" % (cost_r, mc))
+                return
+    tg = _c("tools_gate")
+    if tg != "off":                                           # the AI Tools must agree with the direction
+        cp2 = next((x for x in STATE["preds"] if x["symbol"] == sym and x["status"] == "open"), None)
+        dec = cp2.get("tools_dec") if cp2 else None
+        want = "BUY" if side == "LONG" else "SELL"
+        if dec is None:
+            _block(sym, "AI Tools gate: the tools gave no opinion (still loading, or no data)")
+            return
+        if not ((dec == want) if tg == "proven" else dec.endswith(want)):
+            _block(sym, "AI Tools gate: the tools say %s, not %s (rule: %s)" % (dec, want, "proven only" if tg == "proven" else "agree"))
+            return
     if decision.endswith("NOW"):
         if not (sign * (price - d["stop"]) > 0 and sign * (d["t1"] - price) > 0):
             _block(sym, "price already moved too close to the stop or past target 1")
@@ -1014,7 +1048,7 @@ SETTABLE = {"max_open": ("int", 1, 8), "daily_loss_r": ("float", 0.5, 10), "risk
             "max_group": ("int", 1, 8), "max_risk_pct": ("float", 0.5, 20), "streak_n": ("int", 0, 10),
             "cooldown_min": ("int", 1, 1440), "max_dd_r": ("float", 0, 100),
             "time_stop_bars": ("int", 0, 500), "mtf": ("bool",), "trail": ("bool",),
-            "min_evidence": ("int", 0, 200), "min_votes": ("int", 0, 4), "use_model": ("bool",), "use_ai": ("bool",)}
+            "min_evidence": ("int", 0, 200), "min_votes": ("int", 0, 4), "use_model": ("bool",), "use_ai": ("bool",), "max_cost_r": ("float", 0, 5)}
 
 COACH_SYSTEM = """You are Paper Coach, a sharp and honest trading coach inside a PAPER-TRADING (fake money) app.
 You can see the user's paper account and the chart they are looking at (data below), and you have tools.
@@ -1022,7 +1056,7 @@ How to work:
 - Ground every number in the data below or in tool results. Never invent prices, levels, indicator values or results. If you do not have a number, say so or call a tool.
 - Use market_snapshot to look at any symbol or timeframe, and backtest to check whether the app's rules worked on past data.
 - Use read_chart when the user asks you to read, explain or judge a chart (structure, support and resistance, candle patterns, breakout, divergence, bias, where the idea is wrong), and compare_timeframes to check whether the smaller and bigger charts agree. Quote its levels and bias exactly. If its confidence is low or its signals are mixed, say so and do not force a direction.
-- Use run_all_tools when the user asks whether to buy or sell, how much to trade, or for the best setup: it runs 69 tools, only tools that proved themselves on that chart vote, and it includes an honest out-of-sample check and a sized plan. Report its decision, the check and the plan exactly. If it says WAIT or the check shows no proven edge, say so plainly: standing aside is a valid answer and protects profit. Use explain_tool to explain one tool.
+- Use run_all_tools when the user asks whether to buy or sell, how much to trade, or for the best setup: it runs 76 tools, only tools that proved themselves on that chart vote, and it includes an honest out-of-sample check and a sized plan. Report its decision, the check and the plan exactly. If it says WAIT or the check shows no proven edge, say so plainly: standing aside is a valid answer and protects profit. Use explain_tool to explain one tool.
 - Use propose_action when the user asks you to close a trade, stop or resume trading, or change a setting. The user must press a confirm button, so say what you proposed. Never claim an action is already done.
 - Be honest about weak evidence: fewer than 30 closed trades is too few to judge a strategy. Point out risk problems (many trades in one market group, big drawdown, no stop-loss thinking).
 - Never promise profit and never say a trade will win. When you discuss a setup, remind briefly that this is paper trading and not financial advice. No real broker is connected.
@@ -2379,7 +2413,7 @@ COACH_TOOLS += CA_TOOLS          # the Paper Coach can now call read_chart and c
 
 
 # ------------------------------------------------------------------ AI Tools (built in)
-# 69 analysis tools (trend, momentum, volatility, volume, price action, statistical) + 6 risk tools.
+# 76 analysis tools (trend, momentum, volatility, volume, price action, statistical) + 6 risk tools.
 # Each tool is tested on the chart's own history (entry next candle, exit after 10 candles, costs charged).
 # A tool only votes if it made money in BOTH the older and the newer part of the history. The combined result
 # is then tested on newer history that the tools were not picked on. Names here start with tt_ / TT_ / _tt.
@@ -3220,6 +3254,69 @@ def _tt69(x):
                       for i in range(5, x.n)]
 
 
+# ================================================================== EXTRA TOOLS (7 more, same testing rules as the others)
+@_tt_tool("momentum", "stochrsi_cross", "Stochastic RSI %K crosses %D inside the oversold / overbought zone", event=True, warm=40)
+def _tt70(x):
+    r, n = x.rsi(), x.n
+    hi, lo = _tt_rmax(r, 14), _tt_rmin(r, 14)
+    raw = [(r[i] - lo[i]) / (hi[i] - lo[i]) if hi[i] > lo[i] else 0.5 for i in range(n)]
+    k = _tt_sma(raw, 3)
+    d = _tt_sma(k, 3)
+    cr = _tt_cross(k, d)
+    return [1 if cr[i] == 1 and k[i] < 0.2 else -1 if cr[i] == -1 and k[i] > 0.8 else 0 for i in range(n)]
+
+@_tt_tool("trend", "trix_zero_cross", "TRIX (triple-smoothed EMA 15, rate of change) crosses zero", event=True, warm=80)
+def _tt71(x):
+    e = _tt_ema(_tt_ema(_tt_ema(x.c, 15), 15), 15)
+    tr = [0.0] + [(e[i] / e[i - 1] - 1.0) * 100.0 if e[i - 1] else 0.0 for i in range(1, x.n)]
+    return _tt_cross(tr, [0.0] * x.n)
+
+@_tt_tool("trend", "elder_ray_13", "Elder Ray: EMA 13 rising while bear power is negative but improving (or the mirror)")
+def _tt72(x):
+    e, out = x.ema(13), [0] * x.n
+    for i in range(1, x.n):
+        bull, bear = x.h[i] - e[i], x.l[i] - e[i]
+        pbull, pbear = x.h[i - 1] - e[i - 1], x.l[i - 1] - e[i - 1]
+        if e[i] > e[i - 1] and bear < 0 and bear > pbear:
+            out[i] = 1
+        elif e[i] < e[i - 1] and bull > 0 and bull < pbull:
+            out[i] = -1
+    return out
+
+@_tt_tool("volatility", "percent_b_walk", "Price walking the upper / lower Bollinger band (%B above 0.8 / below 0.2) with EMA 50 agreeing")
+def _tt73(x):
+    _, up, lo, _, _ = x.bb()
+    e, out = x.ema(50), [0] * x.n
+    for i in range(x.n):
+        w = up[i] - lo[i]
+        if w <= 0:
+            continue
+        pb = (x.c[i] - lo[i]) / w
+        out[i] = 1 if pb > 0.8 and x.c[i] > e[i] else -1 if pb < 0.2 and x.c[i] < e[i] else 0
+    return out
+
+@_tt_tool("price_action", "key_reversal", "Key reversal: new 20-candle low then a close above the prior high (or the mirror at a high)", event=True, warm=30)
+def _tt74(x):
+    hi, lo, out = x.hh(20), x.ll(20), [0] * x.n
+    for i in range(21, x.n):
+        if x.l[i] <= lo[i - 1] and x.c[i] > x.h[i - 1]:
+            out[i] = 1
+        elif x.h[i] >= hi[i - 1] and x.c[i] < x.l[i - 1]:
+            out[i] = -1
+    return out
+
+@_tt_tool("statistical", "kama_cross_er", "Price crosses the adaptive moving average while the market is trending (efficiency ratio above 0.3)", event=True, warm=40)
+def _tt75(x):
+    k, er = _tt_kama(x.c), x.er(20)
+    cr = _tt_cross(x.c, k)
+    return [cr[i] if er[i] > 0.3 else 0 for i in range(x.n)]
+
+@_tt_tool("trend", "supertrend_flip_7_2", "Supertrend (ATR 7, x2) changes direction", event=True)
+def _tt76(x):
+    tr = x.memo("st72", lambda: _tt_supertrend(x.h, x.l, x.c, 7, 2.0))
+    return [0] + [tr[i] if tr[i] != tr[i - 1] else 0 for i in range(1, x.n)]
+
+
 # ------------------------------------------------------------------ the 6 risk tools (calculators, they decide how much / whether)
 def tt_kelly(p, avg_win, avg_loss):
     """Kelly fraction from a hit rate and average win / loss. Used only as a cap (quarter Kelly)."""
@@ -3543,7 +3640,7 @@ def _tt_summary(r):
 TT_TOOLS = [
     {"type": "function", "function": {
         "name": "run_all_tools",
-        "description": "Run all 69 analysis tools (trend, momentum, volatility, volume, price action, statistical) on a symbol. "
+        "description": "Run all 76 analysis tools (trend, momentum, volatility, volume, price action, statistical) on a symbol. "
                        "Each tool is tested on the chart's own history; only proven tools vote. Returns the decision, how many tools "
                        "agree, an honest out-of-sample check, the regime and a sized trade plan.",
         "parameters": {"type": "object", "properties": {
@@ -3667,7 +3764,7 @@ th{color:var(--mut);font-weight:600;cursor:pointer}.pill{display:inline-block;pa
 .ok{background:#12452f;color:#7ff0b8}.no{background:#2b2f5e;color:#9aa0d6}.scroll{max-height:420px;overflow:auto}
 </style></head><body><div class="wrap">
 <h1>AI Tools</h1>
-<p class="sub">69 analysis tools + 6 risk tools. Every tool is tested on this chart's own history. Only tools that proved themselves vote, and the combined result is checked on newer history. Paper trading only. No tool set can guarantee profit.</p>
+<p class="sub">76 analysis tools + 6 risk tools. Every tool is tested on this chart's own history. Only tools that proved themselves vote, and the combined result is checked on newer history. Paper trading only. No tool set can guarantee profit.</p>
 <div class="bar">
  <div><label>Password</label><input type="password" id="pw" style="width:110px"></div>
  <div><label>Symbol</label><input id="sym" value="btc" style="width:100px"></div>
@@ -3697,7 +3794,7 @@ function render(r){
   if(r.plan){const p=r.plan,c=el('div','card');sec(c,'Trade plan (paper)',[p.side+' at '+p.entry,'Stop '+p.stop+' ('+p.stop_distance_atr+' ATR)','Target 1 '+p.target1+' (1.5 to 1)','Target 2 '+p.target2+' (3 to 1)','Quantity '+p.quantity+' = '+p.position_value+' money','Money at risk '+p.risk_money+' ('+p.risk_percent_used+'% of capital)'].concat(r.chance_of_losing_half_in_150_trades!=null?['Rough chance of losing half the account in 150 trades at this risk: '+Math.round(r.chance_of_losing_half_in_150_trades*100)+'%']:[]));g.appendChild(c);}
   const rc=el('div','card');sec(rc,'Market regime',['Trend: '+r.regime.trend_state+' (ADX '+r.regime.adx+')','Volatility: '+r.regime.volatility_state+' (ATR '+r.regime.atr_percent+'% of price)','Size multiplier: '+r.regime.size_multiplier].concat(r.regime.notes));g.appendChild(rc);
   const vc=el('div','card');sec(vc,'Strongest proven votes now',r.top_votes.map(v=>v.signal+' - '+v.tool+' ('+v.cat+', weight '+v.weight+', won '+Math.round(v.hit*100)+'% of '+v.n+')'));g.appendChild(vc);
-  const cc=el('div','card');sec(cc,'By category',Object.keys(r.by_category).map(k=>{const x=r.by_category[k];return k+': '+x.validated+' of '+x.tools+' proven, now '+x.buy+' buy / '+x.sell+' sell';}));g.appendChild(cc);
+  const AG={trend:'Trend agent',momentum:'Momentum agent',volatility:'Volatility agent',volume:'Volume agent',price_action:'Price-action agent',statistical:'Statistical agent'};const cc=el('div','card');sec(cc,'Specialist agents (one per tool group)',Object.keys(r.by_category).map(k=>{const x=r.by_category[k];const st=x.buy>x.sell?'BUY':x.sell>x.buy?'SELL':'NEUTRAL';return (AG[k]||k)+': '+st+' ('+x.validated+' of '+x.tools+' tools proven, now '+x.buy+' buy / '+x.sell+' sell)';}));g.appendChild(cc);
   o.appendChild(g);
   if(r.warnings.length){const w=el('div','card');sec(w,'Careful',r.warnings,'warn');o.appendChild(w);}
   const tc=el('div','card');tc.appendChild(el('div','k','All tools'));
@@ -3713,7 +3810,7 @@ function render(r){
   sc.appendChild(tb);tc.appendChild(sc);o.appendChild(tc);
 }
 async function run(){
-  $('msg').className='warn';$('msg').textContent='Running 69 tools on the chart history... this can take a few seconds.';
+  $('msg').className='warn';$('msg').textContent='Running 76 tools on the chart history... this can take a few seconds.';
   try{sessionStorage.setItem('ppw',$('pw').value);}catch(e){}
   const r=await fetch('/api/aitools/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('pw').value,symbol:$('sym').value,tf:$('tf').value,capital:$('cap').value,risk:$('risk').value,leverage:$('lev').value})});
   let j;try{j=await r.json();}catch(e){j={error:'Bad reply ('+r.status+')'};}
@@ -3772,7 +3869,8 @@ def register(app, authorized, live_signal, parse_money, ta):
                "mtf": bool(d.get("mtf", True)), "trail": bool(d.get("trail", False)),
                "min_evidence": _num(d, "min_evidence", 0, 0, 200, int),
                "min_votes": _num(d, "min_votes", 0, 0, 4, int),
-               "use_model": bool(d.get("use_model", True)), "use_ai": bool(d.get("use_ai", True))}
+               "use_model": bool(d.get("use_model", True)), "use_ai": bool(d.get("use_ai", True)),
+               "tools_gate": d.get("tools_gate") if d.get("tools_gate") in ("off", "agree", "proven") else "agree"}
         with _lock:
             STATE["config"] = cfg
             STATE["enabled"] = True
@@ -4067,68 +4165,116 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Paper Trader</title>
 <style>
-  body{font-family:system-ui,sans-serif;max-width:1180px;margin:0 auto;padding:16px;background:#0f1419;color:#e6e6e6}
-  h1{font-size:1.4rem;margin:.2em 0} h2{font-size:1.05rem;margin:0 0 8px}
-  a{color:#58a6ff} .sub,.note{color:#9aa4af} .note{font-size:.8rem}
-  section{background:#18202a;padding:14px;border-radius:10px;margin-top:14px}
-  label{display:grid;gap:4px;font-size:.9rem;color:#b8c2cc}
-  label.chk{display:flex;gap:8px;align-items:center;margin-top:10px}
+  :root{
+    --bg:#070b17; --bg2:#0c1226; --card:#111a31; --card2:#0d1427; --line:#22304f; --line2:#2d3f66;
+    --txt:#e8edf9; --mut:#8b99b8; --blue:#4f8cff; --violet:#8b5cf6; --green:#22c55e; --red:#ef4444; --amber:#f5b83d;
+    --radius:14px;
+  }
+  *{box-sizing:border-box}
+  html{color-scheme:dark}
+  body{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;max-width:1200px;margin:0 auto;padding:20px 16px 60px;color:var(--txt);line-height:1.5;
+    background:radial-gradient(900px 500px at 10% -10%,rgba(79,140,255,.16),transparent 60%),radial-gradient(800px 500px at 100% 0%,rgba(139,92,246,.14),transparent 55%),var(--bg);
+    background-attachment:fixed}
+  h1{font-size:1.9rem;margin:.1em 0;font-weight:800;letter-spacing:-.02em;background:linear-gradient(90deg,#fff,#9db8ff 55%,#c4a8ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+  h1 .note{-webkit-text-fill-color:var(--mut);font-weight:500;font-size:.85rem;letter-spacing:0;margin-left:6px}
+  h2{font-size:1.05rem;margin:0 0 10px;font-weight:700;letter-spacing:-.01em;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+  h2 .note{font-weight:500}
+  a{color:#8db4ff;text-decoration:none} a:hover{text-decoration:underline}
+  .sub,.note{color:var(--mut)} .note{font-size:.8rem}
+  section{background:linear-gradient(180deg,rgba(255,255,255,.03),rgba(255,255,255,0)),var(--card);border:1px solid var(--line);padding:18px;border-radius:var(--radius);margin-top:16px;
+    box-shadow:0 8px 30px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.04)}
+  label{display:grid;gap:5px;font-size:.84rem;color:#aab6d3;font-weight:500}
+  label.chk{display:flex;gap:9px;align-items:center;margin-top:10px;cursor:pointer}
   label.chk input{width:auto}
-  input,select{padding:10px;border-radius:6px;border:1px solid #2c3a4a;background:#0f1419;color:#e6e6e6;font-size:1rem}
-  details{margin-top:12px;border:1px dashed #2c3a4a;border-radius:8px;padding:10px}
-  summary{cursor:pointer;color:#b8c2cc}
-  .row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
-  .row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:10px}
-  .btns{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
-  button{padding:11px 16px;border:0;border-radius:6px;background:#2f81f7;color:#fff;font-size:1rem;cursor:pointer;flex:1}
-  button:disabled{opacity:.6}
-  button.red{background:#a33a3a} button.grey{background:#4a5563} button.green{background:#1f7a3d}
-  .err{color:#ff8a8a;min-height:1.2em}
-  .warn{color:#f0b429;font-size:.85rem;margin:6px 0 0}
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
-  .box{background:#0f1419;border:1px solid #2c3a4a;border-radius:8px;padding:8px;text-align:center}
-  .box b{display:block;font-size:1.05rem} .box span{font-size:.75rem;color:#9aa4af}
-  .t{background:#0f1419;border:1px solid #2c3a4a;border-radius:8px;padding:10px;margin-top:8px;font-size:.85rem;line-height:1.5}
-  .pos{color:#4cc27a} .neg{color:#ff8a8a}
-  .tag{padding:2px 8px;border-radius:10px;font-weight:700;font-size:.75rem;color:#fff;margin-right:6px}
-  .tag.LONG{background:#1f7a3d} .tag.SHORT{background:#a33a3a}
-  #ev div{font-size:.8rem;color:#b8c2cc;margin-top:4px}
-  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-  .chips button{flex:none;padding:6px 12px;font-size:.8rem;background:#0f1419;border:1px solid #2c3a4a;color:#b8c2cc;border-radius:16px}
-  .sym{display:grid;grid-template-columns:2fr 1fr 1fr 1.5fr 1fr;gap:6px;font-size:.85rem;padding:6px 0;border-bottom:1px solid #2c3a4a}
-  .lab{display:grid;grid-template-columns:1.2fr .7fr .8fr 1fr .8fr 2.4fr;gap:6px;font-size:.8rem;padding:6px 0;border-bottom:1px solid #2c3a4a}
-  .sym.h,.lab.h{color:#9aa4af;font-size:.75rem}
-  .layout{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(300px,1fr);gap:14px;align-items:start}
+  input,select{padding:11px 12px;border-radius:10px;border:1px solid var(--line2);background:var(--card2);color:var(--txt);font-size:.95rem;font-family:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
+  input:focus,select:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(79,140,255,.25)}
+  input[type=checkbox]{accent-color:var(--blue);width:17px;height:17px;padding:0}
+  details{margin-top:14px;border:1px dashed var(--line2);border-radius:12px;padding:12px;background:rgba(255,255,255,.015)}
+  summary{cursor:pointer;color:#c3cde6;font-weight:600}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+  .row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:12px}
+  @media (max-width:640px){.row,.row3{grid-template-columns:1fr}}
+  .btns{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
+
+  /* ---------- buttons ---------- */
+  button{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:12px 18px;border:0;border-radius:12px;
+    background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff;font-weight:600;font-size:.95rem;line-height:1.1;font-family:inherit;cursor:pointer;flex:1;letter-spacing:.01em;
+    box-shadow:0 6px 18px rgba(79,140,255,.28),inset 0 1px 0 rgba(255,255,255,.22);
+    transition:transform .12s ease,box-shadow .15s ease,filter .15s ease}
+  button:hover{transform:translateY(-2px);filter:brightness(1.1);box-shadow:0 10px 24px rgba(79,140,255,.38),inset 0 1px 0 rgba(255,255,255,.25)}
+  button:active{transform:translateY(0) scale(.98);filter:brightness(.95)}
+  button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+  button:disabled{opacity:.55;cursor:not-allowed;transform:none;filter:grayscale(.3)}
+  button.green{background:linear-gradient(135deg,#16a34a,#22c55e);box-shadow:0 6px 18px rgba(34,197,94,.28),inset 0 1px 0 rgba(255,255,255,.22)}
+  button.green:hover{box-shadow:0 10px 24px rgba(34,197,94,.4),inset 0 1px 0 rgba(255,255,255,.25)}
+  button.red{background:linear-gradient(135deg,#dc2626,#f97316);box-shadow:0 6px 18px rgba(239,68,68,.28),inset 0 1px 0 rgba(255,255,255,.22)}
+  button.red:hover{box-shadow:0 10px 24px rgba(239,68,68,.4),inset 0 1px 0 rgba(255,255,255,.25)}
+  button.grey{background:linear-gradient(180deg,#26365a,#1b2745);color:#dbe4fb;box-shadow:0 4px 12px rgba(0,0,0,.3),inset 0 1px 0 rgba(255,255,255,.08);border:1px solid var(--line2)}
+  button.grey:hover{box-shadow:0 8px 18px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.1)}
+  .err{color:#ff8f8f;min-height:1.2em}
+  .warn{color:var(--amber);font-size:.85rem;margin:8px 0 0;padding:8px 12px;background:rgba(245,184,61,.08);border:1px solid rgba(245,184,61,.25);border-radius:10px}
+  .warn:empty{display:none}
+
+  /* ---------- stat tiles ---------- */
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+  .box{position:relative;background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:12px 8px;text-align:center;overflow:hidden;transition:transform .12s,border-color .15s}
+  .box:before{content:"";position:absolute;left:0;right:0;top:0;height:2px;background:linear-gradient(90deg,var(--blue),var(--violet))}
+  .box:hover{transform:translateY(-2px);border-color:var(--line2)}
+  .box b{display:block;font-size:1.15rem;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+  .box span{font-size:.74rem;color:var(--mut)}
+  .t{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px;font-size:.86rem;line-height:1.55}
+  .pos{color:#34d399} .neg{color:#ff7b7b}
+  .tag{padding:3px 10px;border-radius:99px;font-weight:700;font-size:.74rem;color:#fff;margin-right:6px;letter-spacing:.03em}
+  .tag.LONG{background:linear-gradient(135deg,#16a34a,#22c55e)} .tag.SHORT{background:linear-gradient(135deg,#dc2626,#f97316)} .tag.WAIT{background:#3b4a6b}
+  #ev div{font-size:.8rem;color:#b3bfd9;margin-top:5px;padding-left:10px;border-left:2px solid var(--line2)}
+
+  /* ---------- chips ---------- */
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .chips button{flex:none;padding:8px 14px;font-size:.8rem;font-weight:600;background:rgba(79,140,255,.1);border:1px solid rgba(79,140,255,.35);color:#bcd2ff;border-radius:99px;box-shadow:none}
+  .chips button:hover{background:rgba(79,140,255,.22);box-shadow:0 4px 14px rgba(79,140,255,.25);transform:translateY(-1px)}
+
+  /* ---------- tables ---------- */
+  .sym{display:grid;grid-template-columns:2fr 1fr 1fr 1.5fr 1fr;gap:6px;font-size:.86rem;padding:8px 4px;border-bottom:1px solid var(--line)}
+  .lab{display:grid;grid-template-columns:1.2fr .7fr .8fr 1fr .8fr 2.4fr;gap:6px;font-size:.8rem;padding:8px 4px;border-bottom:1px solid var(--line)}
+  .sc{display:grid;grid-template-columns:1.2fr .7fr .8fr 1.3fr 2fr;gap:6px;font-size:.82rem;padding:8px 4px;border-bottom:1px solid var(--line)}
+  .sym.h,.lab.h,.sc.h{color:var(--mut);font-size:.72rem;text-transform:uppercase;letter-spacing:.06em;font-weight:700}
+  .sym:not(.h):hover,.lab:not(.h):hover,.sc:not(.h):hover{background:rgba(255,255,255,.03)}
+  .layout{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(300px,1fr);gap:16px;align-items:start}
   @media (max-width:900px){.layout{grid-template-columns:1fr}}
-  .tgl{display:flex;flex-wrap:wrap;gap:2px 14px;margin-top:4px}
+  .tgl{display:flex;flex-wrap:wrap;gap:2px 16px;margin-top:6px}
   .tgl label.chk{margin-top:6px;font-size:.8rem}
-  .tag.WAIT{background:#4a5563}
-  .sc{display:grid;grid-template-columns:1.2fr .7fr .8fr 1.3fr 2fr;gap:6px;font-size:.82rem;padding:6px 0;border-bottom:1px solid #2c3a4a}
-  .sc.h{color:#9aa4af;font-size:.75rem}
   .chk.sm{font-size:.8rem}
-  .ck{display:grid;grid-template-columns:52px 1.2fr 3fr;gap:8px;padding:6px 0;border-bottom:1px solid #2c3a4a;font-size:.85rem}
-  .ck .fix{color:#f0b429;font-size:.8rem;grid-column:2 / 4}
-  #coach{display:flex;flex-direction:column;height:640px}
-  #clog{flex:1;overflow-y:auto;display:grid;gap:8px;align-content:start;margin-bottom:8px;padding-right:2px}
-  .cb{padding:8px 12px;border-radius:10px;white-space:pre-wrap;word-break:break-word;font-size:.88rem;line-height:1.4;max-width:94%}
-  .cb.user{background:#2f81f7;justify-self:end}
-  .cb.assistant{background:#0f1419;border:1px solid #2c3a4a;justify-self:start}
-  .cb.err{color:#ff8a8a}
-  .cused{margin-top:6px;font-size:.72rem;color:#9aa4af}
-  .cact{display:block;margin-top:8px;padding:7px 10px;font-size:.8rem;background:#1f7a3d;border-radius:6px;text-align:left;flex:none;width:100%}
+  .ck{display:grid;grid-template-columns:52px 1.2fr 3fr;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);font-size:.86rem}
+  .ck .fix{color:var(--amber);font-size:.8rem;grid-column:2 / 4}
+
+  /* ---------- coach ---------- */
+  #coach{display:flex;flex-direction:column;height:660px}
+  #clog{flex:1;overflow-y:auto;display:grid;gap:10px;align-content:start;margin-bottom:8px;padding-right:2px}
+  .cb{padding:10px 14px;border-radius:14px;white-space:pre-wrap;word-break:break-word;font-size:.88rem;line-height:1.45;max-width:94%}
+  .cb.user{background:linear-gradient(135deg,var(--blue),var(--violet));justify-self:end;border-bottom-right-radius:4px}
+  .cb.assistant{background:var(--card2);border:1px solid var(--line);justify-self:start;border-bottom-left-radius:4px}
+  .cb.err{color:#ff8f8f}
+  .cused{margin-top:8px;font-size:.72rem;color:var(--mut)}
+  .cact{display:block;margin-top:10px;padding:9px 12px;font-size:.8rem;background:linear-gradient(135deg,#16a34a,#22c55e);border-radius:10px;text-align:left;flex:none;width:100%;justify-content:flex-start}
   #cform{display:flex;gap:8px;margin-top:6px}
   #cform input{flex:1;min-width:0}
-  .live{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;padding:8px 10px;background:#0f1419;border:1px solid #2c3a4a;border-radius:8px}
-  .lvbox{padding:2px 8px;border-radius:6px}
-  .lvprice{font-size:1.5rem;font-weight:700;font-variant-numeric:tabular-nums}
-  .lvprice.up{color:#4cc27a} .lvprice.down{color:#ff8a8a}
+
+  /* ---------- live price bar ---------- */
+  .live{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px;padding:10px 14px;background:var(--card2);border:1px solid var(--line);border-radius:12px}
+  .lvbox{padding:2px 10px;border-radius:8px}
+  .lvprice{font-size:1.7rem;font-weight:800;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+  .lvprice.up{color:#34d399} .lvprice.down{color:#ff7b7b}
   .fu{animation:fu .7s ease-out} .fd{animation:fd .7s ease-out}
-  @keyframes fu{from{background:rgba(63,185,80,.55)}to{background:transparent}}
-  @keyframes fd{from{background:rgba(248,81,73,.55)}to{background:transparent}}
-  .dot{width:10px;height:10px;border-radius:50%;display:inline-block;background:#4a5563}
-  .dot.live{background:#3fb950;animation:pulse 1.2s infinite} .dot.slow{background:#f0b429} .dot.dead{background:#f85149}
-  @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(63,185,80,.7)}70%{box-shadow:0 0 0 8px rgba(63,185,80,0)}100%{box-shadow:0 0 0 0 rgba(63,185,80,0)}}
-  .clear{background:none;border:0;color:#9aa4af;font-size:.8rem;cursor:pointer;padding:4px 0;flex:none}
+  @keyframes fu{from{background:rgba(34,197,94,.5)}to{background:transparent}}
+  @keyframes fd{from{background:rgba(239,68,68,.5)}to{background:transparent}}
+  .dot{width:11px;height:11px;border-radius:50%;display:inline-block;background:#4a5878}
+  .dot.live{background:#22c55e;animation:pulse 1.3s infinite} .dot.slow{background:var(--amber)} .dot.dead{background:var(--red)}
+  @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.7)}70%{box-shadow:0 0 0 9px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+  .clear{background:none!important;border:0;color:var(--mut);font-size:.8rem;cursor:pointer;padding:4px 0;flex:none;box-shadow:none!important;transform:none!important;filter:none!important;justify-content:flex-start}
+  .clear:hover{color:var(--txt)}
+  #chart{border:1px solid var(--line)}
+  ::-webkit-scrollbar{width:9px;height:9px} ::-webkit-scrollbar-thumb{background:#2a3a5e;border-radius:9px} ::-webkit-scrollbar-track{background:transparent}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
 <h1>Paper Trader <span class="note">fake money, real signals</span></h1>
 <p class="sub">Trades the app's BUY/SELL signals automatically with virtual money, 24 hours, on crypto, Indian stocks, forex and commodities. <a href="/">Back to planner</a></p>
@@ -4160,6 +4306,7 @@ PAGE = r"""<!doctype html>
     <label class="chk"><input id="mtf" type="checkbox" checked> Trade only with the higher-timeframe trend (a 15m trade needs the 1h trend to agree)</label>
     <label class="chk"><input id="umodel" type="checkbox" checked> Edge model: a small learned model (tested on data it never saw) gives a vote</label>
     <label class="chk"><input id="uai" type="checkbox" checked> AI second opinion: the AI reviews every new call and gives a vote</label>
+    <label>AI Tools gate: the 76 tools must agree before a trade is taken<select id="tgate"><option value="agree" selected>Agree (BUY/SELL or lean, same direction)</option><option value="proven">Proven only (strict, trades rarely)</option><option value="off">Off</option></select></label>
     <label class="chk"><input id="trail" type="checkbox"> After Target 1, trail the stop and let the winner run (instead of closing at Target 2)</label>
     <div class="row">
       <label>Max trades per market group, same direction<input id="mg" type="number" min="1" max="8" value="2"></label>
@@ -4179,8 +4326,8 @@ PAGE = r"""<!doctype html>
   </details>
   <label class="chk"><input id="alert" type="checkbox" checked> Sound + notification when a trade opens or closes</label>
   <label style="margin-top:10px">Password (leave empty if you did not set APP_PASSWORD)<input id="pw" type="password"></label>
-  <div class="btns"><button id="start">Start</button><button id="stop" class="grey">Stop</button><button id="reset" class="red">Reset</button></div>
-  <div class="btns" id="resumebox" style="display:none"><button id="resume" class="green">Resume trading</button></div>
+  <div class="btns"><button id="start">&#9654; Start</button><button id="stop" class="grey">&#9632; Stop</button><button id="reset" class="red">&#8635; Reset</button></div>
+  <div class="btns" id="resumebox" style="display:none"><button id="resume" class="green">&#9654; Resume trading</button></div>
   <p class="err" id="msg"></p>
   <p class="note" id="status"></p>
   <div id="flags"></div>
@@ -4232,13 +4379,13 @@ PAGE = r"""<!doctype html>
     <button type="button" data-q="Review my results so far. Is the sample big enough? What should I change?">Review me</button>
     <button type="button" data-q="Is it a good time to trade according to my own rules?">Safe to trade?</button>
   </div>
-  <form id="cform"><input id="cq" placeholder="Ask anything: why, what if, close my BTC trade..." autocomplete="off" maxlength="1500"><button type="submit" style="flex:none">Send</button></form>
+  <form id="cform"><input id="cq" placeholder="Ask anything: why, what if, close my BTC trade..." autocomplete="off" maxlength="1500"><button type="submit" style="flex:none">Send &#10148;</button></form>
   <button type="button" class="clear" id="cclr">Clear chat</button>
   <p class="note">The coach sees your paper account and this chart, can check any symbol, and can suggest actions that need your confirm click. Not financial advice.</p>
 </section>
 </div>
 <section><h2>Strategy lab <span class="note">test the rules on past data before you trust a symbol</span></h2>
-  <div class="btns"><button id="lab" class="grey">Test my symbols on past data</button><button id="labkeep" class="green" style="display:none">Keep only the symbols that passed</button></div>
+  <div class="btns"><button id="lab" class="grey">&#129514; Test my symbols on past data</button><button id="labkeep" class="green" style="display:none">&#10003; Keep only the symbols that passed</button></div>
   <div id="labout"></div>
   <p class="note">Uses the timeframe above and the same BUY/SELL rules, with an estimated cost per trade subtracted. A symbol "passes" with at least 30 trades, a positive result after costs and a profit factor of 1.1 or more. Past results are not a promise.</p></section>
 <section><h2>Result so far <span class="note">money in your capital currency, and in R</span></h2><div class="grid" id="stats"></div>
@@ -4264,16 +4411,16 @@ PAGE = r"""<!doctype html>
 <section><h2>Closed trades (last 20)</h2><div id="closed"></div></section>
 <section><h2>Log</h2><div id="ev"></div></section>
 <section><h2>System check <span class="note">find and fix problems yourself</span></h2>
-  <div class="btns"><button id="sck" class="grey" type="button" style="flex:none">Run system check</button></div>
+  <div class="btns"><button id="sck" class="grey" type="button" style="flex:none">&#128737; Run system check</button></div>
   <div id="sckout"></div></section>
 <section><h2>Backup</h2>
   <p class="note">Render forgets everything when it redeploys. Download a backup before you change any code, and restore it afterwards.</p>
-  <div class="btns"><button id="bk" class="grey">Backup (.json)</button><button id="csvb" class="grey">Trades (.csv)</button><button id="rs" class="grey">Restore</button></div>
+  <div class="btns"><button id="bk" class="grey">&#11015; Backup (.json)</button><button id="csvb" class="grey">&#128196; Trades (.csv)</button><button id="rs" class="grey">&#11014; Restore</button></div>
   <input type="file" id="rsf" accept=".json" style="display:none">
   <label class="chk"><input id="abck" type="checkbox" checked> Keep an automatic backup in this browser, and restore it by itself if Render forgets the data</label>
   <p class="note" id="abinfo"></p>
 </section>
-<p class="note"><a href="/chart-agent" style="color:#9ec1ff">Open the Chart Agent (smart chart reading)</a> | <a href="/ai-tools" style="color:#9ec1ff">Open AI Tools (69 tools + risk tools)</a></p>
+<p class="note"><a href="/chart-agent" style="color:#9ec1ff">Open the Chart Agent (smart chart reading)</a> | <a href="/ai-tools" style="color:#9ec1ff">Open AI Tools (76 tools + risk tools)</a></p>
 <p class="note" id="ver"></p>
 <p class="note">Paper results are not a promise of real results. Real markets have gaps, delays and bigger slippage. Not financial advice.</p>
 <script>
@@ -4295,7 +4442,7 @@ function cfgBody(){ return {symbols:$('syms').value, tf:$('tf').value, capital:$
   leverage:$('lev').value, interval:$('intv').value, max_open:$('maxo').value, daily_loss_r:$('dl').value,
   mtf:$('mtf').checked, trail:$('trail').checked, max_group:$('mg').value, max_risk_pct:$('mrp').value,
   streak_n:$('sn').value, cooldown_min:$('cd').value, max_dd_r:$('mdd').value, time_stop_bars:$('tsb').value, min_evidence:$('mev').value,
-  min_votes:$('mvotes').value, use_model:$('umodel').checked, use_ai:$('uai').checked}; }
+  min_votes:$('mvotes').value, use_model:$('umodel').checked, use_ai:$('uai').checked, tools_gate:$('tgate').value}; }
 $('start').onclick = async()=>{ msg(); try{ await api('/api/paper/start', cfgBody()); refresh(); }catch(e){ msg(e.message);} };
 $('stop').onclick = async()=>{ msg(); try{ await api('/api/paper/stop'); refresh(); }catch(e){ msg(e.message);} };
 $('resume').onclick = async()=>{ msg(); try{ await api('/api/paper/resume'); refresh(); }catch(e){ msg(e.message);} };
@@ -4357,7 +4504,7 @@ function prefill(c){
   const set = (id, v) => { if(v!==undefined && v!==null) $(id).value = v; };
   set('maxo', c.max_open); set('dl', c.daily_loss_r); set('mg', c.max_group); set('mrp', c.max_risk_pct);
   set('sn', c.streak_n); set('cd', c.cooldown_min); set('mdd', c.max_dd_r); set('tsb', c.time_stop_bars); set('mev', c.min_evidence); set('mvotes', c.min_votes);
-  if(c.use_model!==undefined) $('umodel').checked = c.use_model; if(c.use_ai!==undefined) $('uai').checked = c.use_ai;
+  if(c.use_model!==undefined) $('umodel').checked = c.use_model; if(c.use_ai!==undefined) $('uai').checked = c.use_ai; if(c.tools_gate) $('tgate').value = c.tools_gate;
   if(c.mtf!==undefined) $('mtf').checked = c.mtf; if(c.trail!==undefined) $('trail').checked = c.trail;
   fillChartSymbols(); loadChart(true);
 }
@@ -4831,7 +4978,7 @@ function scoreboard(sc){
     const word = {hit:'RIGHT', miss:'WRONG', expired:'expired', void:'never triggered', open:'open'}[x.status] || x.status;
     r.appendChild(el('div', x.status==='hit' ? 'pos' : x.status==='miss' ? 'neg' : 'note',
       x.symbol+' '+x.side+' | entry '+f(x.entry)+' | stop '+f(x.stop)+' | target 1 '+f(x.t1)+' | '+word+' | '+x.consensus+' of 4 agree'
-      +(x.model_p!=null?' | model '+Math.round(x.model_p*100)+'%':'')+(x.ai_verdict?' | AI: '+x.ai_verdict+' ('+x.ai_conf+')':'')+' | '+x.age_min+' min ago'
+      +(x.model_p!=null?' | model '+Math.round(x.model_p*100)+'%':'')+(x.ai_verdict?' | AI: '+x.ai_verdict+' ('+x.ai_conf+')':'')+(x.tools_dec?' | tools: '+x.tools_dec:'')+' | '+x.age_min+' min ago'
       +(x.blocked ? ' | NO TRADE: '+x.blocked : (x.status==='open' ? ' | trade opened or order placed' : ''))));
   });
 }
